@@ -13,6 +13,7 @@ from strategy.signal import SignalGenerator
 from strategy.roll_finder import RollFinder
 from execution.order_executor import OrderExecutor
 from utils.time_utils import MarketClock
+from utils.audit_logger import AuditLogger
 
 # Load config
 def load_config(path='config/config.yaml'):
@@ -33,6 +34,7 @@ async def main_loop():
         port=config['ibkr']['port'],
         client_id=config['ibkr']['client_id']
     )
+    audit_logger = AuditLogger()
     
     try:
         await connector.connect()
@@ -100,8 +102,14 @@ async def main_loop():
                 
                 if signal:
                     logger.info(f"Signal Generated: {signal} for {contract.localSymbol}")
+                    qty = abs(pos.position)
+                    
                     if signal['action'] == 'CLOSE':
-                        await executor.place_order(contract, 'BUY', abs(pos.position)) # Buy to Close
+                        trade = await executor.place_order(contract, 'BUY', qty) # Buy to Close
+                        audit_logger.log_trade(
+                            'CLOSE', contract.localSymbol, qty, trade.order.lmtPrice,
+                            signal['reason'], signal.get('context')
+                        )
                     
                     elif signal['action'] == 'ROLL':
                         # Find Roll Candidate
@@ -112,9 +120,18 @@ async def main_loop():
                             logger.info(f"Selected Roll Candidate: {roll_candidate.localSymbol}")
                             # Execute Roll (Close Old, Open New)
                             # 1. Buy to Close
-                            await executor.place_order(contract, 'BUY', abs(pos.position))
+                            trade_close = await executor.place_order(contract, 'BUY', qty)
+                            audit_logger.log_trade(
+                                'ROLL_CLOSE', contract.localSymbol, qty, trade_close.order.lmtPrice,
+                                signal['reason'], signal.get('context')
+                            )
+                            
                             # 2. Sell to Open
-                            await executor.place_order(roll_candidate, 'SELL', abs(pos.position))
+                            trade_open = await executor.place_order(roll_candidate, 'SELL', qty)
+                            audit_logger.log_trade(
+                                'ROLL_OPEN', roll_candidate.localSymbol, qty, trade_open.order.lmtPrice,
+                                "Rolling from previous position", {'previous_contract': contract.localSymbol}
+                            )
                         else:
                              logger.warning("No Roll Candidate found. Holding position.")
 
@@ -146,7 +163,13 @@ async def main_loop():
                         logger.info(f"Selected Contract to Sell: {best_contract.localSymbol} (Strike: {best_contract.strike})")
                         
                         # Execute Order (Sell to Open)
-                        await executor.place_order(best_contract, 'SELL', qty)
+                        trade = await executor.place_order(best_contract, 'SELL', qty)
+                        
+                        audit_logger.log_trade(
+                            'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                            entry_signal['reason'], entry_signal.get('context')
+                        )
+
             else:
                  logger.info("Outside Entry Window. Skipping new trades.")
 
