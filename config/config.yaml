@@ -1,7 +1,6 @@
 account:
   id: "" # 留空或填写您的 IBKR 账户 ID
   currency: "USD"
-  max_cash_usage: 0.95 # 风控：最大资金占用比例 (0.95 = 95%)，防止过度杠杆
 
 symbol:
   underlying: "QQQ"
