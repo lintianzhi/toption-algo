@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import MagicMock
 from datetime import datetime
 from src.strategy.signal import SignalGenerator
 
@@ -42,9 +43,29 @@ class TestSignalGenerator(unittest.TestCase):
         self.assertEqual(signal['qty'], 2)
         self.assertEqual(signal['strike'], 99) # 100 * 0.99
 
-    def test_no_entry_if_position_exists(self):
-        """Should not open new position if one exists."""
-        signal = self.signal_gen.check_entry_signal(100, 15, existing_positions=['dummy'])
+    def test_entry_signal_tier_1_fill(self):
+        """Test partial fill logic."""
+        # VXN=25 (Tier 2, Target=2). Position=1. Should buy 1 more.
+        
+        # Mock Position Object
+        from unittest.mock import MagicMock
+        pos = MagicMock()
+        pos.position = -1 # Short 1
+        
+        signal = self.signal_gen.check_entry_signal(current_price=100, vxn_value=25, existing_positions=[pos])
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['qty'], 1) # 2 - 1 = 1
+        self.assertEqual(signal['strike'], 99)
+
+    def test_no_entry_if_full_position(self):
+        """Should not open if already at target qty."""
+        # VXN=25 (Tier 2, Target=2). Position=2. Should do nothing.
+        
+        pos1 = MagicMock()
+        pos1.position = -2
+        
+        signal = self.signal_gen.check_entry_signal(100, 25, existing_positions=[pos1])
         self.assertIsNone(signal)
 
     def test_take_profit(self):

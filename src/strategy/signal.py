@@ -34,11 +34,17 @@ class SignalGenerator:
             None if no action.
             Dict {'action': 'OPEN', 'qty': int, 'strike': float, 'dte': int, 'context': dict} if actionable.
         """
-        if existing_positions:
+        # Calculate current total quantity for QQQ Puts
+        current_qty = sum(abs(pos.position) for pos in existing_positions)
+        
+        tier = self.get_tier(vxn_value)
+        target_qty = tier['qty']
+        
+        # Logic: Only open if we are below the target quantity for this tier
+        if current_qty >= target_qty:
             return None
 
-        tier = self.get_tier(vxn_value)
-        qty = tier['qty']
+        qty_to_open = target_qty - current_qty
         otm_pct = tier['otm_pct']
         
         # Calculate Target Strike
@@ -52,15 +58,17 @@ class SignalGenerator:
 
         return {
             'action': 'OPEN',
-            'qty': qty,
+            'qty': int(qty_to_open),
             'strike': target_strike,
             'dte': self.config['strategy']['entry']['dte'],
-            'reason': f"VXN {vxn_value} -> Tier {qty}x",
+            'reason': f"VXN {vxn_value} -> Target {target_qty}x (Current {current_qty}x)",
             'context': {
                 'vxn_value': vxn_value,
                 'current_price': current_price,
                 'target_strike': target_strike,
-                'tier_otm_pct': otm_pct
+                'tier_otm_pct': otm_pct,
+                'current_qty': current_qty,
+                'target_qty': target_qty
             }
         }
 

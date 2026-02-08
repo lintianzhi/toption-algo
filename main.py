@@ -137,38 +137,37 @@ async def main_loop():
 
             # 5. Check Entry Signal (Only inside Entry Window)
             if market_clock.can_trade_entry():
-                # Simple Logic: If no positions, check entry
-                if not qqq_positions:
-                    entry_signal = strategy.check_entry_signal(qqq_price, vxn_value, qqq_positions)
+                # Let SignalGenerator decide if we need more positions
+                entry_signal = strategy.check_entry_signal(qqq_price, vxn_value, qqq_positions)
+                
+                if entry_signal and entry_signal['action'] == 'OPEN':
+                    logger.info(f"Entry Signal: {entry_signal}")
                     
-                    if entry_signal and entry_signal['action'] == 'OPEN':
-                        logger.info(f"Entry Signal: {entry_signal}")
-                        
-                        # Get Option Chain for Target DTE
-                        target_dte = entry_signal['dte']
-                        target_strike = entry_signal['strike']
-                        qty = entry_signal['qty']
-                        
-                        chain = await feed.get_option_chain(target_dte)
-                        
-                        # Find contract closest to target_strike
-                        # Filter for Put
-                        puts = [c for c in chain if c.right == 'P']
-                        if not puts:
-                            logger.warning(f"No puts found for DTE={target_dte}")
-                            continue
+                    # Get Option Chain for Target DTE
+                    target_dte = entry_signal['dte']
+                    target_strike = entry_signal['strike']
+                    qty = entry_signal['qty']
+                    
+                    chain = await feed.get_option_chain(target_dte)
+                    
+                    # Find contract closest to target_strike
+                    # Filter for Put
+                    puts = [c for c in chain if c.right == 'P']
+                    if not puts:
+                        logger.warning(f"No puts found for DTE={target_dte}")
+                        continue
 
-                        best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
-                        
-                        logger.info(f"Selected Contract to Sell: {best_contract.localSymbol} (Strike: {best_contract.strike})")
-                        
-                        # Execute Order (Sell to Open)
-                        trade = await executor.place_order(best_contract, 'SELL', qty)
-                        
-                        audit_logger.log_trade(
-                            'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
-                            entry_signal['reason'], entry_signal.get('context')
-                        )
+                    best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
+                    
+                    logger.info(f"Selected Contract to Sell: {best_contract.localSymbol} (Strike: {best_contract.strike})")
+                    
+                    # Execute Order (Sell to Open)
+                    trade = await executor.place_order(best_contract, 'SELL', qty)
+                    
+                    audit_logger.log_trade(
+                        'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                        entry_signal['reason'], entry_signal.get('context')
+                    )
 
             else:
                  logger.info("Outside Entry Window. Skipping new trades.")
