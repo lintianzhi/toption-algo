@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, AsyncMock
 from datetime import datetime
-from src.strategy.roll_finder import RollFinder
+from strategy.roll_finder import RollFinder
 
 class TestRollFinder(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

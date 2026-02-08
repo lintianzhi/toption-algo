@@ -4,8 +4,7 @@ import yaml
 import sys
 from pathlib import Path
 
-# Add src to path
-sys.path.append(str(Path(__file__).parent / 'src'))
+# Add src to path (Removed, project is now flat)
 
 from broker.connector import IBConnector
 from broker.data_feed import DataFeed

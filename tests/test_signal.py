@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import MagicMock
 from datetime import datetime
-from src.strategy.signal import SignalGenerator
+from strategy.signal import SignalGenerator
 
 class TestSignalGenerator(unittest.TestCase):
     def setUp(self):
