@@ -29,11 +29,22 @@ class IBConnector:
     def is_connected(self):
         return self.ib.isConnected()
 
+    async def reconnect(self):
+        """Disconnect and Connect again."""
+        self.disconnect()
+        await asyncio.sleep(2) # Wait for socket to clear
+        await self.connect()
+
     async def ensure_connected(self):
         """Checks connection and reconnects if necessary."""
         if not self.ib.isConnected():
             self.logger.warning("Connection lost. Attempting to reconnect...")
-            await self.connect()
+            try:
+                await self.connect()
+            except Exception as e:
+                self.logger.error(f"Reconnect failed: {e}")
+                # Don't raise, just let the loop retry later
+
 
 if __name__ == "__main__":
     # Test connection

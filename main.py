@@ -2,6 +2,7 @@ import asyncio
 import logging
 import yaml
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # Add src to path (Removed, project is now flat)
@@ -19,10 +20,14 @@ def load_config(path='config/config.yaml'):
     with open(path, 'r') as f:
         return yaml.safe_load(f)
 
-async def main_loop():
-    # Setup Logging
-    logging.basicConfig(level=logging.INFO, 
-                        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+async def run_strategy_session():
+    """
+    Runs a single session of the strategy.
+    Returns: True if should restart immediately, False if fatal error.
+    """
+    # Setup Logging (Reuse or reconfigure?)
+    # Reconfiguring basicConfig is tricky if already set.
+    # We rely on existing loggers.
     logger = logging.getLogger('Main')
     
     config = load_config()
@@ -39,7 +44,9 @@ async def main_loop():
         await connector.connect()
     except Exception as e:
         logger.error(f"Initial connection failed: {e}")
-        return
+        # Wait a bit before retry
+        await asyncio.sleep(60) 
+        return True # Restart
 
     feed = DataFeed(connector)
     executor = OrderExecutor(connector, config)
@@ -48,41 +55,67 @@ async def main_loop():
     market_clock = MarketClock(config)
     
     # Wait for market details on startup
-    # We need a valid contract to get market hours. QQQ is a good proxy.
-    qqq_contract = feed.qqq_contract
-    await market_clock.update_market_hours(connector, qqq_contract)
-    
-    logger.info("Strategy Started. Waiting for market data...")
+    try:
+        qqq_contract = feed.qqq_contract
+        await market_clock.update_market_hours(connector, qqq_contract)
+    except Exception as e:
+        logger.error(f"Failed to fetch market hours: {e}")
+        # Might be TWS offline or no data. Retry later.
+        connector.disconnect()
+        await asyncio.sleep(60)
+        return True
+
+    logger.info("Strategy Session Started.")
+
+    # Tracking for Daily Restart
+    last_check_date = datetime.now().date()
 
     while True:
         try:
             # 1. Check Connection
-            await connector.ensure_connected()
+            if not connector.is_connected():
+                logger.warning("Connection lost inside loop. Attempting quick reconnect...")
+                try:
+                    await connector.reconnect()
+                    # Re-subscribe to market data if needed?
+                    # DataFeed tickers might be stale.
+                    # Safest is to BREAK and restart session.
+                    logger.info("Reconnect successful, but restarting session to refresh subscriptions.")
+                    return True 
+                except Exception:
+                    logger.error("Reconnect failed. Restarting session completely.")
+                    return True
+
+            # 2. Daily Restart Check (e.g. at 08:30 AM before market open)
+            # This handles TWS daily reset which might kill connection silently or mess up state.
+            current_dt = datetime.now()
+            if current_dt.date() > last_check_date:
+                if current_dt.hour >= 8 and current_dt.hour < 9: # Restart window
+                    logger.info("Daily Scheduled Restart (08:00-09:00).")
+                    connector.disconnect()
+                    return True
             
-            # Periodically update market hours (e.g. daily restart handles this, or check date change)
-            # For simplicity, assume restart daily.
-            
+            # Periodically update market hours
             current_time = market_clock.get_current_time()
             if not market_clock.can_manage_positions():
                 logger.info(f"Market Closed or Outside Window ({current_time}). Sleeping...")
                 await asyncio.sleep(60)
                 continue
 
-            # 2. Get Data
+            # 3. Get Data
             qqq_price = await feed.get_underlying_price()
-            vxn_value = await feed.get_vxn() # Note: VXN data might be delayed or limited
+            vxn_value = await feed.get_vxn() 
             
             logger.info(f"Market Check: QQQ={qqq_price}, VXN={vxn_value}")
             
-            # 3. Get Existing Positions
+            # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
             qqq_positions = [p for p in positions if p.contract.symbol == 'QQQ' and p.contract.secType == 'OPT']
             
-            # 4. Check Exit/Roll Signals for Existing Positions (Manage Risk)
+            # 5. Check Exit/Roll Signals for Existing Positions (Manage Risk)
             for pos in qqq_positions:
                 contract = pos.contract
                 # Get detailed Greeks/Price for this option
-                # This requires reqMktData for the option
                 opt_ticker = connector.ib.reqMktData(contract, '', False, False)
                 await asyncio.sleep(0.5) # Wait for tick
                 
@@ -132,7 +165,7 @@ async def main_loop():
                         else:
                              logger.warning("No Roll Candidate found. Holding position.")
 
-            # 5. Check Entry Signal (Only inside Entry Window)
+            # 6. Check Entry Signal (Only inside Entry Window)
             if market_clock.can_trade_entry():
                 # Let SignalGenerator decide if we need more positions
                 entry_signal = strategy.check_entry_signal(qqq_price, vxn_value, qqq_positions)
@@ -172,15 +205,34 @@ async def main_loop():
             # Sleep before next cycle
             await asyncio.sleep(60) # Check every minute
 
-            # Sleep before next cycle
-            await asyncio.sleep(60) # Check every minute
-
         except Exception as e:
             logger.error(f"Error in main loop: {e}")
             await asyncio.sleep(5)
+            # If critical error (e.g. logic bug), maybe don't restart?
+            # But for robustness, we usually restart.
+            return True
+
+async def main():
+    logging.basicConfig(level=logging.INFO, 
+                        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    logger = logging.getLogger('Supervisor')
+    
+    logger.info("Starting Strategy Supervisor...")
+    while True:
+        try:
+            should_restart = await run_strategy_session()
+            if not should_restart:
+                break
+            
+            logger.info("Session ended. Restarting in 5 seconds...")
+            await asyncio.sleep(5)
+            
+        except KeyboardInterrupt:
+            logger.info("Supervisor stopped by user.")
+            break
+        except Exception as e:
+            logger.critical(f"Supervisor crashed: {e}")
+            await asyncio.sleep(60)
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main_loop())
-    except KeyboardInterrupt:
-        print("Strategy Stopped by User.")
+    asyncio.run(main())
