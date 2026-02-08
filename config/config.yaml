@@ -20,13 +20,15 @@ strategy:
   entry:
     dte: 4             # Days to Expiration (卖4个工作日后的期权)
     frequency: "daily" # 检查频率
-    tiers:             # VXN 分档逻辑 (qty 为绝对手数)
-      - { vxn_min: 0,     vxn_max: 20.37, qty: 2, otm_pct: 0.00 } # 正常 ATM
-      - { vxn_min: 20.37, vxn_max: 22.7,  qty: 2, otm_pct: -0.01 }
-      - { vxn_min: 22.7,  vxn_max: 25.0,  qty: 2, otm_pct: -0.02 }
-      - { vxn_min: 25.0,  vxn_max: 36.0,  qty: 2, otm_pct: -0.03 }
-      - { vxn_min: 36.0,  vxn_max: 45.0,  qty: 2, otm_pct: -0.03 }
-      - { vxn_min: 45.0,  vxn_max: 999.0, qty: 3, otm_pct: -0.03 }
+    tiers:             # VXN 分档逻辑
+      # qty: 目标总持仓手数 (Target Total Position)
+      # 逻辑: 如果 当前持仓 >= qty, 则不开新仓; 如果 当前持仓 < qty, 则补齐差额
+      - { vxn_min: 0,     vxn_max: 20.37, qty: 2, otm_pct: 0.00 } # 正常 ATM (总持仓目标: 2手)
+      - { vxn_min: 20.37, vxn_max: 22.7,  qty: 2, otm_pct: -0.01 } # (总持仓目标: 2手, 此时不加仓)
+      - { vxn_min: 22.7,  vxn_max: 25.0,  qty: 4, otm_pct: -0.02 } # (总持仓目标: 4手, 补2手)
+      - { vxn_min: 25.0,  vxn_max: 36.0,  qty: 6, otm_pct: -0.03 } # (总持仓目标: 6手, 补2手)
+      - { vxn_min: 36.0,  vxn_max: 45.0,  qty: 8, otm_pct: -0.03 } # (总持仓目标: 8手, 补2手)
+      - { vxn_min: 45.0,  vxn_max: 999.0, qty: 10, otm_pct: -0.03 } # (总持仓目标: 10手, 补2手)
   
   roll:
     enabled: true
