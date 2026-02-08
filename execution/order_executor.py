@@ -3,9 +3,15 @@ import logging
 from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg
 
 class OrderExecutor:
-    def __init__(self, connector):
+    def __init__(self, connector, config):
         self.ib = connector.ib
+        self.config = config
         self.logger = logging.getLogger(__name__)
+        
+        # Load execution settings
+        exec_config = config['strategy'].get('execution', {})
+        self.wait_time = exec_config.get('algo_wait_seconds', 5)
+        self.max_attempts = exec_config.get('max_chase_attempts', 10)
 
     async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None):
         """
@@ -57,7 +63,7 @@ class OrderExecutor:
             if limit_price and limit_price < end_price:
                 end_price = limit_price # Don't go above user limit
 
-        self.logger.info(f"SmartExec {action}: Start {start_price} -> End {end_price} (Step {step})")
+        self.logger.info(f"SmartExec {action}: Start {start_price} -> End {end_price} (Step {step}, Wait {self.wait_time}s)")
 
         # 3. Place Initial Order
         current_price = start_price
@@ -65,9 +71,8 @@ class OrderExecutor:
         trade = self.ib.placeOrder(contract, order)
         
         # 4. Chase Loop
-        max_attempts = 10 # 5 seconds * 10 = 50 seconds max duration
-        for i in range(max_attempts):
-            await asyncio.sleep(5) # Wait 5 seconds
+        for i in range(self.max_attempts):
+            await asyncio.sleep(self.wait_time) 
             
             if trade.isDone():
                 self.logger.info(f"Order Filled @ {trade.orderStatus.avgFillPrice}")
@@ -77,7 +82,7 @@ class OrderExecutor:
             if (action == 'SELL' and current_price <= end_price) or \
                (action == 'BUY' and current_price >= end_price):
                 self.logger.info("Reached price limit. Waiting for fill...")
-                continue # Just wait, don't adjust further
+                continue # Just wait
             
             # Adjust Price
             new_price = round(current_price + price_adjustment, 2)
@@ -93,9 +98,6 @@ class OrderExecutor:
             self.ib.placeOrder(contract, order) # Update
             current_price = new_price
 
-        # If still not filled after loop, maybe cancel or leave it?
-        # Strategy: Leave it at worst price (limit) or Cancel?
-        # Leaving it at limit_price is safer than cancelling.
         if not trade.isDone():
             self.logger.warning(f"Order NOT filled after chasing. Left at {current_price}.")
             
@@ -108,7 +110,7 @@ class OrderExecutor:
         Price: Negative (Credit).
         Strategy: Start with High Credit -> Chase to Target Credit.
         """
-        # ... Construct Combo Contract (Same as before) ...
+        # Construct Combo Contract
         contract = Contract()
         contract.symbol = close_contract.symbol
         contract.secType = 'BAG'
@@ -129,60 +131,41 @@ class OrderExecutor:
         
         contract.comboLegs = [leg1, leg2]
 
-        # Pricing Logic for Roll
+        # Pricing Logic
         # We want Credit. Price should be negative.
-        # Target: -net_credit_target (e.g. 0.0 -> 0.0)
-        # Optimistic: More Credit! (e.g. -0.10)
+        # Target: -net_credit_target
+        # Optimistic: More negative (More Credit)
         
-        # Get Market Data for LEGS to estimate Combo Spread
-        # This is tricky for Combos. IBKR might not give Combo Bid/Ask directly quickly.
-        # We can approximate from legs or just use "Mid Credit" and chase.
-        
-        # Simplification: 
-        # Start: Target Credit + 0.10 (Try to get extra dime)
-        # End: Target Credit (Don't accept less than plan)
-        
-        start_credit = net_credit_target + 0.10
+        start_credit = net_credit_target + 0.10 # Try to get 0.10 extra credit
         end_credit = net_credit_target
         step = 0.02
         
-        # Convert to Limit Prices (Negative)
-        # Start Price: -(Target + 0.10) = -0.10 (Lower price = More Credit for Seller? Wait)
-        # BUY Combo Order: Price is Debit you pay.
-        # If Price = -0.10, you PAY -0.10 => You RECEIVE 0.10.
-        # So Lower Price (more negative) = More Credit.
-        
-        # Wait: 
-        # If I Limit Buy @ -0.10 (Receive 0.10).
-        # If I Limit Buy @ -0.20 (Receive 0.20).
-        # -0.20 is smaller than -0.10.
-        # To be "Optimistic" (get more money), I should start with SMALLER price (more negative).
-        # e.g. Start @ -0.20 -> Adjust to -0.10 -> End @ 0.0
-        
         start_price = -1 * abs(start_credit) 
         end_price = -1 * abs(end_credit)
-        # Step: Increase price (move towards positive/zero)
+        # To get from -0.10 (Start) to 0.00 (End), we INCREASE price
         price_adjustment = step 
         
-        self.logger.info(f"SmartRoll: Start {start_price} (Credit {start_credit}) -> End {end_price} (Credit {end_credit})")
+        self.logger.info(f"SmartRoll: Start {start_price} -> End {end_price} (Wait {self.wait_time}s)")
         
         current_price = start_price
         order = LimitOrder('BUY', quantity, current_price)
         trade = self.ib.placeOrder(contract, order)
         
         # Chase Loop
-        for i in range(10): # 50 secs
-            await asyncio.sleep(5)
+        for i in range(self.max_attempts):
+            await asyncio.sleep(self.wait_time)
+            
             if trade.isDone():
                 return trade
                 
+            # Check Limit (Don't pay debit if we want credit)
+            if current_price >= end_price:
+                 continue
+                 
             new_price = round(current_price + price_adjustment, 2)
-            if new_price > end_price: # Don't cross limit (don't pay debit if target is 0)
+            if new_price > end_price: 
                 new_price = end_price
                 
-            if abs(new_price - current_price) < 0.001 and current_price == end_price:
-                 continue # Already at limit
-            
             self.logger.info(f"Adjusting Roll Price: {current_price} -> {new_price}")
             order.lmtPrice = new_price
             self.ib.placeOrder(contract, order)

@@ -10,6 +10,9 @@ symbol:
 
 strategy:
   timezone: "America/New_York" # 交易时区，自动处理夏令时/冬令时
+  execution:
+    algo_wait_seconds: 5       # 追单等待时间 (秒)
+    max_chase_attempts: 10     # 最大追单尝试次数 (总时间 = wait * attempts)
   schedule:
     entry_window: 
       start: "10:00" # 开盘后半小时开始检查开仓

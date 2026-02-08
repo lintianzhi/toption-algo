@@ -42,7 +42,7 @@ async def main_loop():
         return
 
     feed = DataFeed(connector)
-    executor = OrderExecutor(connector)
+    executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
     roll_finder = RollFinder(feed, config)
     market_clock = MarketClock(config)
@@ -117,19 +117,17 @@ async def main_loop():
                         
                         if roll_candidate:
                             logger.info(f"Selected Roll Candidate: {roll_candidate.localSymbol}")
-                            # Execute Roll (Close Old, Open New)
-                            # 1. Buy to Close
-                            trade_close = await executor.place_order(contract, 'BUY', qty)
-                            audit_logger.log_trade(
-                                'ROLL_CLOSE', contract.localSymbol, qty, trade_close.order.lmtPrice,
-                                signal['reason'], signal.get('context')
-                            )
                             
-                            # 2. Sell to Open
-                            trade_open = await executor.place_order(roll_candidate, 'SELL', qty)
+                            # Execute Roll as a Single Combo Order (Atomic)
+                            trade_roll = await executor.execute_roll(contract, roll_candidate, qty, net_credit_target=0.0)
+                            
                             audit_logger.log_trade(
-                                'ROLL_OPEN', roll_candidate.localSymbol, qty, trade_open.order.lmtPrice,
-                                "Rolling from previous position", {'previous_contract': contract.localSymbol}
+                                'ROLL_COMBO', 
+                                f"{contract.localSymbol}->{roll_candidate.localSymbol}", 
+                                qty, 
+                                trade_roll.order.lmtPrice,
+                                signal['reason'], 
+                                signal.get('context')
                             )
                         else:
                              logger.warning("No Roll Candidate found. Holding position.")
