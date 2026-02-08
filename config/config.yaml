@@ -1,0 +1,58 @@
+account:
+  id: "" # 留空或填写您的 IBKR 账户 ID
+  currency: "USD"
+  max_cash_usage: 0.95 # 风控：最大资金占用比例 (0.95 = 95%)，防止过度杠杆
+
+symbol:
+  underlying: "QQQ"
+  volatility_index: "VXN" # QQQ 对应 VXN, SPY 对应 VIX
+  exchange: "SMART"
+  currency: "USD"
+
+strategy:
+  timezone: "America/New_York" # 交易时区，自动处理夏令时/冬令时
+  schedule:
+    entry_window: 
+      start: "10:00" # 开盘后半小时开始检查开仓
+      end: "15:30"   # 收盘前半小时停止开仓
+    close_window:
+      start: "09:30" # 开盘即开始监控平仓/风控
+      end: "15:55"   # 收盘前5分钟强制结束所有操作
+  entry:
+    dte: 4             # Days to Expiration (卖4个工作日后的期权)
+    frequency: "daily" # 检查频率
+    tiers:             # VXN 分档逻辑 (qty 为绝对手数)
+      - { vxn_min: 0,     vxn_max: 20.37, qty: 2, otm_pct: 0.00 } # 正常 ATM
+      - { vxn_min: 20.37, vxn_max: 22.7,  qty: 2, otm_pct: -0.01 }
+      - { vxn_min: 22.7,  vxn_max: 25.0,  qty: 2, otm_pct: -0.02 }
+      - { vxn_min: 25.0,  vxn_max: 36.0,  qty: 2, otm_pct: -0.03 }
+      - { vxn_min: 36.0,  vxn_max: 45.0,  qty: 2, otm_pct: -0.03 }
+      - { vxn_min: 45.0,  vxn_max: 999.0, qty: 3, otm_pct: -0.03 }
+  
+  roll:
+    enabled: true
+    trigger_itm_pct: 0.01 # 跌破行权价 > 1% 时触发
+    max_days_out: 30      # 最远往后找 30 天
+    target_credit: 0.0    # 必须产生净权利金 (>= 0)
+    
+  close:
+    take_profit:
+      enabled: true
+      min_profit_pct: 0.90 # 收益率 >= 90%
+      max_price: 0.30      # 且 价格 < 0.3
+    stop_loss:
+      enabled: true
+      max_delta: 0.85      # 绝对 Delta > 0.85
+    time_exit:
+      enabled: true
+      hour: 15             # 收盘前时间 (例如 15:45)
+      minute: 45
+
+ibkr:
+  host: "127.0.0.1"
+  port: 7497 # 7497 (Paper) or 7496 (Live)
+  client_id: 1
+
+logging:
+  level: "INFO"
+  file: "data/logs/trading.log"
