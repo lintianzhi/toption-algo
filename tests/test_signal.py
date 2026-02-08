@@ -1,0 +1,85 @@
+import unittest
+from datetime import datetime
+from src.strategy.signal import SignalGenerator
+
+class TestSignalGenerator(unittest.TestCase):
+    def setUp(self):
+        # Base Config for testing
+        self.config = {
+            'strategy': {
+                'entry': {
+                    'dte': 4,
+                    'tiers': [
+                        {'vxn_min': 0, 'vxn_max': 20, 'qty': 1, 'otm_pct': 0.0},
+                        {'vxn_min': 20, 'vxn_max': 30, 'qty': 2, 'otm_pct': -0.01},
+                    ]
+                },
+                'roll': {'trigger_itm_pct': 0.01},
+                'close': {
+                    'take_profit': {'enabled': True, 'min_profit_pct': 0.9, 'max_price': 0.3},
+                    'stop_loss': {'enabled': True, 'max_delta': 0.85}
+                }
+            }
+        }
+        self.signal_gen = SignalGenerator(self.config)
+
+    def test_entry_signal_tier_1(self):
+        """Test entry logic for low VXN (Tier 1)."""
+        # VXN=15, Price=100. Should buy 1 lot @ 100 Strike (0% OTM)
+        signal = self.signal_gen.check_entry_signal(current_price=100, vxn_value=15, existing_positions=[])
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['action'], 'OPEN')
+        self.assertEqual(signal['qty'], 1)
+        self.assertEqual(signal['strike'], 100) # 100 * 1.0
+
+    def test_entry_signal_tier_2(self):
+        """Test entry logic for med VXN (Tier 2)."""
+        # VXN=25, Price=100. Should buy 2 lots @ 99 Strike (-1% OTM)
+        signal = self.signal_gen.check_entry_signal(current_price=100, vxn_value=25, existing_positions=[])
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['qty'], 2)
+        self.assertEqual(signal['strike'], 99) # 100 * 0.99
+
+    def test_no_entry_if_position_exists(self):
+        """Should not open new position if one exists."""
+        signal = self.signal_gen.check_entry_signal(100, 15, existing_positions=['dummy'])
+        self.assertIsNone(signal)
+
+    def test_take_profit(self):
+        """Test Take Profit Logic (Profit > 90% and Price < 0.3)."""
+        # Sold @ 1.00, Now @ 0.05. Profit = 95%. Price < 0.3. -> CLOSE
+        pos = {'avgPrice': 1.00, 'marketPrice': 0.05, 'strike': 100, 'expiry': '20231215'}
+        
+        signal = self.signal_gen.check_exit_signal(pos, current_price=105, current_delta=-0.01, time_now=datetime.now())
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['action'], 'CLOSE')
+        self.assertEqual(signal['reason'], 'TAKE_PROFIT')
+
+    def test_stop_loss_delta(self):
+        """Test Stop Loss on high Delta."""
+        # Delta = -0.90 (abs > 0.85). -> CLOSE
+        pos = {'avgPrice': 1.00, 'marketPrice': 5.00, 'strike': 100, 'expiry': '20231215'}
+        
+        signal = self.signal_gen.check_exit_signal(pos, current_price=95, current_delta=-0.90, time_now=datetime.now())
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['action'], 'CLOSE')
+        self.assertEqual(signal['reason'], 'STOP_LOSS_DELTA')
+
+    def test_roll_trigger(self):
+        """Test Roll Trigger (ITM > 1%)."""
+        # Strike 100. Price 98. ITM = (100-98)/100 = 0.02 (2%). 2% > 1%. -> ROLL
+        pos = {'avgPrice': 1.00, 'marketPrice': 2.00, 'strike': 100, 'expiry': '20231215'}
+        
+        # Delta is moderate (-0.4), so not stop loss yet.
+        signal = self.signal_gen.check_exit_signal(pos, current_price=98, current_delta=-0.40, time_now=datetime.now())
+        
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['action'], 'ROLL')
+        self.assertEqual(signal['reason'], 'ITM_PROTECTION')
+
+if __name__ == '__main__':
+    unittest.main()
