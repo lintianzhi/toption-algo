@@ -76,29 +76,30 @@ class RollFinder:
                 continue # No options for this date (e.g. weekend/holiday)
                 
             # Filter contracts for this date
-            # Strategy: Prioritize ATM/OTM relative to CURRENT SPOT PRICE.
-            # We want to roll our ITM position to a new position that is ideally ATM or OTM,
-            # clearing the risk, provided we can do it for a Credit.
+            # Strategy: STRICTLY target ATM or OTM Puts relative to SPOT PRICE.
+            # We must NOT roll into a new ITM position. The goal is to reduce risk.
+            # So Candidate Strike <= Current Spot Price.
             
             # Candidates: Strikes <= Current Spot Price (OTM Puts)
-            # We allow strikes slightly above spot (ITM) only if we can't get credit otherwise?
-            # User instruction: "Look at daily ATM options".
-            # So we focus on strikes around Spot Price.
-            
-            # Let's collect all strikes <= Spot Price * 1.02 (Allow slight ITM)
-            # And definitely <= Current Strike (We don't want to roll UP into deeper ITM)
+            # And definitely <= Current Strike (Rolling down or same)
             
             daily_candidates = []
-            max_allowed_strike = min(current_contract.strike, current_price * 1.02) # Cap at current strike or slightly ITM
+            # Max allowable strike is the current Spot Price (ATM) or Current Strike, whichever is lower?
+            # Actually, if we are deep ITM, we WANT to roll down to Spot.
+            # So max strike is Spot Price.
+            # But we also shouldn't roll UP if we were already OTM (unlikely for a roll logic).
+            # Let's just say: Strike <= Spot Price.
+            
+            max_allowed_strike = current_price # Strict ATM/OTM cap
             
             for d in details:
                 c = d.contract
-                # Filter: Strike must be safe (<= max_allowed) AND reasonable (> 80% spot)
+                # Filter: Strike must be OTM (<= Spot) AND reasonable (> 80% spot)
                 if c.strike <= max_allowed_strike and c.strike > current_price * 0.8:
                     daily_candidates.append(c)
             
-            # Sort descending: Highest Strike (Closest to ATM/ITM) first.
-            # This maximizes Premium. We want the highest strike that still gives a credit.
+            # Sort descending: Highest Strike (Closest to ATM) first.
+            # This maximizes Premium. We want the highest strike that is still OTM/ATM.
             daily_candidates.sort(key=lambda x: x.strike, reverse=True)
             
             # Check top 10 strikes
