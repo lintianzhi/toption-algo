@@ -52,22 +52,30 @@ class DataFeed:
         self.ib.qualifyContracts(self.underlying_contract)
         today = datetime.now().date()
         
-        # --- Attempt 1: Direct Target Date Query ---
-        target_date_obj = today + timedelta(days=dte_target)
+        # --- Attempt 1: Direct Target Date Query (Range Scan) ---
+        # Instead of betting on a single day, scan a small window starting from DTE.
+        # This handles cases where DTE lands on a weekend or holiday.
+        # We scan [DTE, DTE+7] to find the first valid expiration.
         
-        # Simple adjustment: if landing on weekend, maybe we want the Friday before or Monday after?
-        # But usually DTE logic implies trading days.
-        # Let's just try the exact calendar date first.
-        target_expiry_str = target_date_obj.strftime('%Y%m%d')
+        start_date = today + timedelta(days=dte_target)
+        found_contracts = []
         
-        self.logger.info(f"Attempting direct fetch for target expiry: {target_expiry_str}")
-        contracts = await self._fetch_contracts_for_expiry(target_expiry_str)
-        
-        if contracts:
-            self.logger.info(f"Direct fetch success! Found {len(contracts)} contracts for {target_expiry_str}")
-            return contracts
+        # Try up to 5 different dates starting from target
+        for i in range(5):
+            query_date = start_date + timedelta(days=i)
+            # Skip if weekend? (Optional, but IBKR query just returns empty anyway)
+            # But let's just query.
             
-        self.logger.info(f"Direct fetch failed for {target_expiry_str}. Falling back to chain scan.")
+            query_str = query_date.strftime('%Y%m%d')
+            # self.logger.debug(f"Scanning direct expiry: {query_str}")
+            
+            contracts = await self._fetch_contracts_for_expiry(query_str)
+            if contracts:
+                found_contracts = contracts
+                self.logger.info(f"Direct scan success! Found {len(contracts)} contracts for {query_str}")
+                return contracts
+        
+        self.logger.info(f"Direct scan failed for range {start_date} -> +5 days. Falling back to chain parameter scan.")
 
         # --- Attempt 2: Fallback to Scan (reqSecDefOptParams) ---
         # 1. Get option parameters (exchanges, strikes, expirations)
