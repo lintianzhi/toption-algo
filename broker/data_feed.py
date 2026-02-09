@@ -91,12 +91,12 @@ class DataFeed:
         # Sort expirations
         expirations = sorted(list(all_expirations))
         
-        today = datetime.now()
+        today = datetime.now().date() # Use date() to ignore time-of-day effects on DTE
         selected_expiry = None
         
         for exp in expirations:
             try:
-                exp_date = datetime.strptime(exp, '%Y%m%d')
+                exp_date = datetime.strptime(exp, '%Y%m%d').date()
                 days_diff = (exp_date - today).days
                 
                 # We want at least dte_target days out
@@ -120,7 +120,7 @@ class DataFeed:
         # We need to find which chain(s) actually contain this expiration
         # and gather strikes from those specific chains.
         relevant_strikes = set()
-        for chain in smart_chains:
+        for chain in valid_chains: # Use valid_chains (standard/smart)
             if selected_expiry in chain.expirations:
                 relevant_strikes.update(chain.strikes)
         
@@ -130,9 +130,7 @@ class DataFeed:
         
         # Filter strikes: 
         # 1. Price range: +/- 20% range is safe for OTM puts
-        # 2. Granularity: Filter out weird strikes (e.g. 429.78) which indicate adjusted contracts.
-        #    Most standard ETF options are in 0.5 or 1.0 increments.
-        #    Let's enforce 0.5 increments for safety.
+        # 2. Granularity: Prefer Integers or .5s to avoid "Error 200" on weird adjusted strikes.
         
         valid_strikes = []
         for k in sorted_strikes:
@@ -140,16 +138,23 @@ class DataFeed:
             if not (current_price * 0.7 < k < current_price * 1.05):
                 continue
                 
-            # Check for granularity (must be multiple of 0.5)
-            # Use small epsilon for float comparison
-            if abs(k % 0.5) > 0.01 and abs(k % 0.5 - 0.5) > 0.01:
+            # Strict Filter: Only allow .0 and .5
+            # This drastically reduces "Error 200" by avoiding odd strikes like 578.0 if they aren't standard.
+            # Actually 578.0 IS an integer. If IBKR errors on it, it simply doesn't exist for that expiry.
+            # We can't know for sure without querying, but filtering keeps list clean.
+            if abs(k % 0.5) > 0.01: 
                 continue
+            
+            # Optimization: For high priced stocks (like QQQ > 400), maybe only scan Integers first?
+            # Let's keep 0.5 for flexibility but we could enforce Integer-only if Error 200 persists.
                 
             valid_strikes.append(k)
             
         contracts = [Option(self.underlying_symbol, selected_expiry, k, 'P', self.exchange) for k in valid_strikes]
         
         # qualifyContracts fills in conId etc.
+        # Note: This step WILL trigger "Error 200" logs from IBKR for any strike that doesn't exist.
+        # This is expected behavior for discovery. We filter the results below.
         contracts = await self.ib.qualifyContractsAsync(*contracts)
         
         # Filter out contracts that failed qualification (conId=0)
