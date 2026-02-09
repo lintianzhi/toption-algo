@@ -167,27 +167,43 @@ async def run_strategy_session():
                     logger.info(f"Signal Generated: {signal} for {contract.localSymbol}")
                     qty = abs(pos.position)
                     
+                    # Sanitize contract to ensure SMART routing
+                    from ib_insync import Option
+                    clean_contract = Option(
+                        symbol=contract.symbol,
+                        lastTradeDateOrContractMonth=contract.lastTradeDateOrContractMonth,
+                        strike=contract.strike,
+                        right=contract.right,
+                        exchange='SMART',
+                        currency=contract.currency
+                    )
+                    # Qualify to fill conId (good practice for SMART routing)
+                    # Note: We can reuse the original conId if we trust it, but SMART routing works best with just symbol/right/expiry/strike
+                    # However, to be safe and fast, we can try to use the conId but force exchange SMART
+                    clean_contract.conId = contract.conId
+                    clean_contract.exchange = 'SMART' 
+                    
                     if signal['action'] == 'CLOSE':
-                        trade = await executor.place_order(contract, 'BUY', qty) # Buy to Close
+                        trade = await executor.place_order(clean_contract, 'BUY', qty) # Buy to Close
                         audit_logger.log_trade(
-                            'CLOSE', contract.localSymbol, qty, trade.order.lmtPrice,
+                            'CLOSE', clean_contract.localSymbol, qty, trade.order.lmtPrice,
                             signal['reason'], signal.get('context')
                         )
                     
                     elif signal['action'] == 'ROLL':
                         # Find Roll Candidate
                         logger.info("Executing ROLL logic...")
-                        roll_candidate = await roll_finder.find_best_roll(contract, underlying_price)
+                        roll_candidate = await roll_finder.find_best_roll(clean_contract, underlying_price)
                         
                         if roll_candidate:
                             logger.info(f"Selected Roll Candidate: {roll_candidate.localSymbol}")
                             
                             # Execute Roll as a Single Combo Order (Atomic)
-                            trade_roll = await executor.execute_roll(contract, roll_candidate, qty, net_credit_target=0.0)
+                            trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty, net_credit_target=0.0)
                             
                             audit_logger.log_trade(
                                 'ROLL_COMBO', 
-                                f"{contract.localSymbol}->{roll_candidate.localSymbol}", 
+                                f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", 
                                 qty, 
                                 trade_roll.order.lmtPrice,
                                 signal['reason'], 
