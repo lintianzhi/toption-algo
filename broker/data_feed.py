@@ -67,11 +67,25 @@ class DataFeed:
         if not smart_chains:
             self.logger.error(f"No option chain found for {self.underlying_symbol}.")
             return []
+
+        # --- Filter for Standard Trading Class ---
+        # QQQ has "QQQ" (Standard) and "2QQQ" (Adjusted). We WANT "QQQ".
+        # Usually standard trading class matches the symbol.
+        standard_chains = [c for c in smart_chains if c.tradingClass == self.underlying_symbol]
+        
+        if standard_chains:
+            # If we found standard chains, use ONLY them. This avoids 2QQQ/Adjusted garbage.
+            # self.logger.info(f"Using standard trading class: {self.underlying_symbol}")
+            valid_chains = standard_chains
+        else:
+            # Fallback: if no standard class found (rare), use all smart chains
+            self.logger.warning(f"No standard trading class found for {self.underlying_symbol}. Using all available chains.")
+            valid_chains = smart_chains
             
         # 2. Find the expiration date closest to dte_target
         # Aggregate ALL expirations from all valid chains
         all_expirations = set()
-        for chain in smart_chains:
+        for chain in valid_chains:
             all_expirations.update(chain.expirations)
             
         # Sort expirations
