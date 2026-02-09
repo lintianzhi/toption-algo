@@ -153,7 +153,13 @@ async def run_strategy_session():
                         logger.error(f"Failed to sell assigned stock {underlying_symbol}: {e}")
 
             # Filter for Option positions on the underlying
-            underlying_opt_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
+            # MUST filter for non-zero positions to avoid processing closed/zombie records (common in Paper Trading)
+            underlying_opt_positions = [
+                p for p in positions 
+                if p.contract.symbol == underlying_symbol 
+                and p.contract.secType == 'OPT'
+                and abs(p.position) > 0
+            ]
             
             # 5. Check Exit/Roll Signals for Existing Positions (Manage Risk)
             # Track active orders to avoid duplicate signals
