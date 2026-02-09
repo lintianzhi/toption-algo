@@ -90,9 +90,13 @@ class MarketClock:
             
             self._calculate_windows()
             
-            self.logger.info(f"Market Hours for {today_str}: {self.market_open_time}-{self.market_close_time}")
-            self.logger.info(f"Entry Window: {self.entry_window_start}-{self.entry_window_end}")
-            self.logger.info(f"Close Window: {self.close_window_start}-{self.close_window_end}")
+            # Print confirmed hours to console/log
+            self.logger.info(f"=== MARKET HOURS CONFIRMED ({today_str}) ===")
+            self.logger.info(f"Market Open : {self.market_open_time}")
+            self.logger.info(f"Market Close: {self.market_close_time}")
+            self.logger.info(f"Entry Window: {self.entry_window_start} -> {self.entry_window_end}")
+            self.logger.info(f"Close Window: {self.close_window_start} -> {self.close_window_end}")
+            self.logger.info("=========================================")
 
         except Exception as e:
             self.logger.error(f"Error fetching market hours: {e}")
