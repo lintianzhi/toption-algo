@@ -67,6 +67,7 @@ class RollFinder:
             # Fetch ALL puts for this date directly (Wildcard)
             # This avoids "missing chain" issues for Dailies.
             
+            from ib_insync import Option # Ensure Option is imported locally or globally
             wildcard = Option(self.feed.underlying_symbol, target_str, 0, 'P', self.config['symbol']['exchange'])
             details = await self.feed.ib.reqContractDetailsAsync(wildcard)
             
