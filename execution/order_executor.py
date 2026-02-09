@@ -49,15 +49,24 @@ class OrderExecutor:
 
         # --- Standard Option Logic (Smart Chasing) ---
         
+        import math
         # 1. Get Market Data
         ticker = self.ib.reqMktData(contract, '', False, False)
         for _ in range(20): # Wait up to 2 seconds for data
-            if ticker.bid > 0 and ticker.ask > 0:
+            # Check for valid numbers (not nan) and positive values
+            if (ticker.bid is not None and not math.isnan(ticker.bid) and ticker.bid > 0) and \
+               (ticker.ask is not None and not math.isnan(ticker.ask) and ticker.ask > 0):
                 break
             await asyncio.sleep(0.1)
             
-        if ticker.bid <= 0 or ticker.ask <= 0:
-            self.logger.warning(f"No valid quotes for {contract.localSymbol}. Aborting Smart Execution.")
+        # Final validation before proceeding
+        valid_quote = (
+            ticker.bid is not None and not math.isnan(ticker.bid) and ticker.bid > 0 and
+            ticker.ask is not None and not math.isnan(ticker.ask) and ticker.ask > 0
+        )
+
+        if not valid_quote:
+            self.logger.warning(f"No valid quotes for {contract.localSymbol} (Bid={ticker.bid}, Ask={ticker.ask}). Aborting Smart Execution.")
             return None
 
         mid_price = (ticker.bid + ticker.ask) / 2
