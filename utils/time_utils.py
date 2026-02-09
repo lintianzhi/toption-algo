@@ -62,7 +62,7 @@ class MarketClock:
                 self._reset_hours()
                 return
 
-            self.logger.info(f"DEBUG: Found today_segment: {today_segment}")
+            self.logger.debug(f"DEBUG: Found today_segment: {today_segment}")
 
             # Parse logic
             # Handle format like '20250209:0930-20250209:1600' or '20250209:0930-1600'
@@ -92,7 +92,7 @@ class MarketClock:
             start_str = extract_hhmm(start_part)
             end_str = extract_hhmm(end_part)
             
-            self.logger.info(f"DEBUG: Parsed start='{start_str}', end='{end_str}'")
+            # self.logger.info(f"DEBUG: Parsed start='{start_str}', end='{end_str}'")
             
             # Convert to time objects
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
