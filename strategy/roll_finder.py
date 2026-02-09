@@ -37,128 +37,80 @@ class RollFinder:
         self.logger.info(f"Looking for Roll. Cost to Close: {close_cost}. Target Credit: {target_credit}")
 
         # 2. Iterate through future expirations
-        # Start from current expiry + 7 days, up to max_days_out
+        # Strategy for Daily Options (QQQ/SPY):
+        # Scan DAY BY DAY from current expiry + 1 day up to max_days_out.
+        # We want the NEAREST valid roll that gives credit.
+        
         try:
             current_expiry = datetime.strptime(current_contract.lastTradeDateOrContractMonth, '%Y%m%d')
         except ValueError:
-             # Handle rare cases where format might be YYYYMMDD without day? Or different?
              self.logger.error(f"Invalid expiry format: {current_contract.lastTradeDateOrContractMonth}")
              return None
 
         max_days = self.config['strategy']['roll']['max_days_out']
-        
-        # Get Option Params to find available expiries
-        # IMPORTANT: Use the underlying contract from DataFeed, not the option contract itself
-        # reqSecDefOptParamsAsync needs underlying info
-        underlying = self.feed.underlying_contract
-        self.feed.ib.qualifyContracts(underlying) # ensure conId is set
-
-        chains = await self.feed.ib.reqSecDefOptParamsAsync(
-            underlying.symbol, '', underlying.secType, underlying.conId)
-        
-        exchange = self.config['symbol']['exchange']
-        smart_chains = [c for c in chains if c.exchange == exchange]
-        if not smart_chains:
-             smart_chains = [c for c in chains if c.exchange == 'SMART']
-             
-        if not smart_chains:
-            self.logger.warning(f"No option chains found for {underlying.symbol}")
-            return None
-            
-        chain = smart_chains[0] # Assume main chain
+        # Start scanning from tomorrow relative to current expiry
+        # (Usually we roll forward, not backward)
+        start_scan_date = current_expiry + timedelta(days=1)
         
         candidates = []
         
-        for exp in sorted(chain.expirations):
-            try:
-                exp_date = datetime.strptime(exp, '%Y%m%d')
-                days_diff = (exp_date - current_expiry).days
+        # Scan loop: check each day for max_days
+        for i in range(max_days):
+            target_date = start_scan_date + timedelta(days=i)
+            target_str = target_date.strftime('%Y%m%d')
+            
+            # Skip weekends? (IBKR query will just return empty, so it's safe to query)
+            # Optimization: If we find a good candidate on Day X, should we stop?
+            # Yes, usually "Roll to the nearest date that works" is the best time-decay strategy.
+            # But let's check if we can get a candidate.
+            
+            # Fetch ALL puts for this date directly (Wildcard)
+            # This avoids "missing chain" issues for Dailies.
+            
+            wildcard = Option(self.feed.underlying_symbol, target_str, 0, 'P', self.config['symbol']['exchange'])
+            details = await self.feed.ib.reqContractDetailsAsync(wildcard)
+            
+            if not details:
+                continue # No options for this date (e.g. weekend/holiday)
                 
-                if 7 <= days_diff <= max_days: # Look for rolls 1-4 weeks out
-                    # Get chain for this expiry
-                    # Filter for strikes relative to current underlying price (ATM/OTM)
-                    # Strategy: We want to roll to a strike that is <= Current Strike AND Ideally ATM or OTM relative to spot.
-                    # But most importantly, we need Credit.
+            # Filter contracts for this date
+            # 1. Strike <= Current Strike (Defensive)
+            # 2. Strike near ATM (Max premium)
+            
+            daily_candidates = []
+            for d in details:
+                c = d.contract
+                if c.strike <= current_contract.strike and c.strike > current_price * 0.8:
+                    daily_candidates.append(c)
+            
+            # Sort descending to check ATM/High strike first
+            daily_candidates.sort(key=lambda x: x.strike, reverse=True)
+            
+            # Check for Credit in this day's candidates
+            # Check top 5 strikes to save time
+            for cand in daily_candidates[:5]:
+                # Qualify/Fix Exchange
+                cand.exchange = self.config['symbol']['exchange']
+                
+                # Get Market Data
+                cand_ticker = self.feed.ib.reqMktData(cand, '', False, False)
+                
+                w_start = datetime.now()
+                while cand_ticker.bid != cand_ticker.bid:
+                        if (datetime.now() - w_start).seconds > 1: # Fast timeout for scanning
+                            break
+                        await asyncio.sleep(0.1)
+                
+                new_premium = cand_ticker.bid
+                if new_premium and new_premium > 0:
+                    net_credit = new_premium - close_cost
                     
-                    # 1. Start with strikes <= current_strike (Defensive Roll)
-                    # 2. Also consider strikes near current spot price (ATM) if current_strike is deep ITM.
-                    #    (Rolling up/down to ATM might be better liquidity, but rolling ITM -> ATM is usually debit. 
-                    #     We stick to <= current_strike for safety, but prioritize those closest to ATM).
-                    
-                    # Candidates: All strikes in chain <= current_contract.strike
-                    valid_strikes = [k for k in chain.strikes if k <= current_contract.strike]
-                    
-                    # Optimization: We only care about strikes that are somewhat close to ATM or current strike.
-                    # Don't scan deep deep OTM puts (which have 0 premium).
-                    # Filter: Strike > 80% of current spot price
-                    valid_strikes = [k for k in valid_strikes if k > current_price * 0.8]
-                    
-                    # Sort strikes descending (Highest first -> Closest to ATM/ITM -> Highest Premium)
-                    # We want the highest strike that gives us a credit.
-                    valid_strikes.sort(reverse=True)
-                    
-                    # Check top 10 strikes
-                    for strike in valid_strikes[:10]:
-                        # Construct contract
-                        from ib_insync import Option
-                        candidate = Option(underlying.symbol, exp, strike, 'P', exchange)
-                        
-                        contracts = await self.feed.ib.qualifyContractsAsync(candidate)
-                        if not contracts:
-                             continue
-                        candidate = contracts[0]
-                        candidate.exchange = exchange 
-                        
-                        # Get Bid Price
-                        cand_ticker = self.feed.ib.reqMktData(candidate, '', False, False)
-                        
-                        # Wait loop
-                        w_start = datetime.now()
-                        while cand_ticker.bid != cand_ticker.bid:
-                             if (datetime.now() - w_start).seconds > 2:
-                                 break
-                             await asyncio.sleep(0.1)
-                        
-                        new_premium = cand_ticker.bid
-                        
-                        if new_premium != new_premium or new_premium <= 0:
-                             continue
-                        
-                        net_credit = new_premium - close_cost
-                        
-                        # We are looking for ANY credit >= 0 (even flat roll is okay if it buys time)
-                        # or slightly negative if configured? (No, config says target_credit=0.0)
-                        
-                        if net_credit >= target_credit:
-                            # self.logger.info(f"Found Candidate: {candidate.localSymbol} (Bid: {new_premium}, Net: {net_credit:.2f})")
-                            candidates.append((candidate, net_credit))
-                            
-                            # Optimization: Since we iterate strikes descending (highest premium first),
-                            # the first one we find that meets credit criteria is likely the "highest strike possible" (most aggressive/ATM).
-                            # Do we stop here for this expiry? 
-                            # Maybe we want to see if we can get MORE credit? 
-                            # Actually, higher strike = higher premium.
-                            # So the first one (highest strike) is the BEST credit we can get for this expiry.
-                            # So yes, we can break inner loop here to save time.
-                            break 
-                            
-            except ValueError:
-                continue
+                    if net_credit >= target_credit:
+                        # FOUND ONE! 
+                        # Since we iterate days from nearest to furthest, and strikes from highest to lowest,
+                        # the first match we find is locally optimal (Nearest date, Highest strike, Good credit).
+                        self.logger.info(f"Found Roll Candidate: {cand.localSymbol} (Date: {target_str}, Credit: {net_credit:.2f})")
+                        return cand
         
-        if not candidates:
-            self.logger.warning("No suitable roll candidate found (Credit condition not met).")
-            return None
-
-        # 3. Select Best Candidate
-        # We have a list of (candidate, credit) from different expirations.
-        # Strategy:
-        # - Prioritize Credit? Or Prioritize Time (Further out)?
-        # - Usually: Roll to the nearest expiry that works? Or furthest?
-        # - Let's sort by Credit descending (Maximize premium collection).
-        # - Secondary sort: Expiry (Sooner? Later? Let's say Sooner to churn faster).
-        
-        # Sort keys: 1. Credit (Desc), 2. Expiry (Asc - handled by stable sort if list was sorted by expiry)
-        best_roll = sorted(candidates, key=lambda x: x[1], reverse=True)[0]
-        
-        self.logger.info(f"Best Roll Selected: {best_roll[0].localSymbol} (Credit: {best_roll[1]:.2f})")
-        return best_roll[0]
+        self.logger.warning("No suitable roll candidate found in next 30 days.")
+        return None
