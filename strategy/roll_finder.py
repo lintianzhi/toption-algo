@@ -57,12 +57,13 @@ class RollFinder:
         # Scan loop: check each day for max_days
         for i in range(max_days):
             target_date = start_scan_date + timedelta(days=i)
-            target_str = target_date.strftime('%Y%m%d')
             
-            # Skip weekends? (IBKR query will just return empty, so it's safe to query)
-            # Optimization: If we find a good candidate on Day X, should we stop?
-            # Yes, usually "Roll to the nearest date that works" is the best time-decay strategy.
-            # But let's check if we can get a candidate.
+            # Optimization: Skip Weekends (Saturday=5, Sunday=6)
+            # IBKR will return Error 200 for these anyway, so save the network call and log noise.
+            if target_date.weekday() >= 5:
+                continue
+                
+            target_str = target_date.strftime('%Y%m%d')
             
             # Fetch ALL puts for this date directly (Wildcard)
             # This avoids "missing chain" issues for Dailies.
