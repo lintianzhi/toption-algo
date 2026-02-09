@@ -17,3 +17,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Refactored `main.py` to use the new configuration structure.
 - Updated `README.md` with new configuration options and features.
+- **Scheduling**: Changed trade window configuration from absolute times (e.g., "10:00") to relative offsets (minutes from market open/close). This ensures correct behavior during early closes (e.g., half-days).
