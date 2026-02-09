@@ -77,12 +77,14 @@ class MarketClock:
             else:
                 start_str, end_str = times_part.split('-')
             
-            # Use specific parsing to ignore potential trailing garbage if format is weird
-            # "unconverted data remains" usually means the string was longer than format
-            # e.g. "1600" vs "16000209" ?? 
-            # Actually, `liquidHours` is reliable, but let's be safer: take first 4 chars.
-            start_str = start_str[:4]
-            end_str = end_str[:4]
+            # Helper to extract time HHMM from strings like '0930' or '20250209:0930'
+            def extract_hhmm(s):
+                if ':' in s:
+                    s = s.split(':')[-1]
+                return s[:4]
+
+            start_str = extract_hhmm(start_str)
+            end_str = extract_hhmm(end_str)
             
             # Convert to time objects
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
