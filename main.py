@@ -223,15 +223,38 @@ async def run_strategy_session():
                             # Execute Roll as a Single Combo Order (Atomic)
                             trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty, net_credit_target=0.0)
                             
+                            # Log Main Roll Decision
                             audit_logger.log_trade(
                                 'ROLL_COMBO', 
-                                f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", 
+                                f"Combo: {clean_contract.localSymbol} -> {roll_candidate.localSymbol}", 
                                 qty, 
                                 trade_roll.order.lmtPrice if trade_roll else 0,
                                 signal['reason'], 
                                 signal.get('context'),
                                 trace_id=trace_id
                             )
+                            
+                            # Log Individual Legs for Clarity (Same UUID)
+                            audit_logger.log_trade(
+                                'ROLL_CLOSE_LEG', 
+                                clean_contract.localSymbol, 
+                                qty, 
+                                0, # Price is part of combo
+                                "Closing Leg of Roll",
+                                {'strike': clean_contract.strike, 'expiry': clean_contract.lastTradeDateOrContractMonth},
+                                trace_id=trace_id
+                            )
+                            
+                            audit_logger.log_trade(
+                                'ROLL_OPEN_LEG', 
+                                roll_candidate.localSymbol, 
+                                qty, 
+                                0, # Price is part of combo
+                                "Opening Leg of Roll",
+                                {'strike': roll_candidate.strike, 'expiry': roll_candidate.lastTradeDateOrContractMonth},
+                                trace_id=trace_id
+                            )
+
                             if trade_roll:
                                 audit_logger.log_execution(trace_id, trade_roll)
                         else:
