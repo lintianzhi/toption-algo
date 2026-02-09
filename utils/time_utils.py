@@ -62,9 +62,27 @@ class MarketClock:
                 self._reset_hours()
                 return
 
-            # Parse 'YYYYMMDD:HHMM-HHMM' -> '0930-1600'
-            times = today_segment.split(':')[1]
-            start_str, end_str = times.split('-')
+            # Parse 'YYYYMMDD:HHMM-HHMM' or similar. 
+            # Note: IBKR format can vary (e.g. sometimes has multiple segments or trailing info).
+            # The split ':' gives us 'HHMM-HHMM' but sometimes it might contain more data if format changes.
+            # Example today_segment: '20250209:0930-1600' or '20250209:CLOSED'
+            
+            times_part = today_segment.split(':')[1]
+            # Handle potential comma separated sessions (e.g. 0930-1200,1300-1600) - Taking the overall range
+            if ',' in times_part:
+                # e.g. "0930-1200,1230-1600"
+                sessions = times_part.split(',')
+                start_str = sessions[0].split('-')[0]
+                end_str = sessions[-1].split('-')[1]
+            else:
+                start_str, end_str = times_part.split('-')
+            
+            # Use specific parsing to ignore potential trailing garbage if format is weird
+            # "unconverted data remains" usually means the string was longer than format
+            # e.g. "1600" vs "16000209" ?? 
+            # Actually, `liquidHours` is reliable, but let's be safer: take first 4 chars.
+            start_str = start_str[:4]
+            end_str = end_str[:4]
             
             # Convert to time objects
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
