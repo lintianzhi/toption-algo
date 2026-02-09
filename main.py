@@ -153,13 +153,34 @@ async def run_strategy_session():
             underlying_opt_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
             
             # 5. Check Exit/Roll Signals for Existing Positions (Manage Risk)
+            # Track active orders to avoid duplicate signals
+            open_orders = await connector.ib.reqOpenOrdersAsync()
+            
             for pos in underlying_opt_positions:
                 contract = pos.contract
                 
-                # Sanitize contract for Market Data request to avoid Error 321
-                # Position contracts might have empty exchange.
+                # Sanitize contract for Market Data request
                 contract.exchange = 'SMART' 
                 
+                # CHECK: If there is already an open order for this contract (or a combo involving it), SKIP.
+                # This prevents infinite loops of Roll/Close orders if the previous one hasn't filled yet.
+                is_pending = False
+                for trade in open_orders:
+                    # Check single leg orders
+                    if trade.contract.conId == contract.conId:
+                        is_pending = True
+                        break
+                    # Check combo legs (BAG)
+                    if trade.contract.secType == 'BAG':
+                        for leg in trade.contract.comboLegs:
+                            if leg.conId == contract.conId:
+                                is_pending = True
+                                break
+                
+                if is_pending:
+                    logger.info(f"Skipping {contract.localSymbol} (Active Order Pending)")
+                    continue
+
                 # Get detailed Greeks/Price for this option
                 opt_ticker = connector.ib.reqMktData(contract, '', False, False)
                 await asyncio.sleep(0.5) # Wait for tick
