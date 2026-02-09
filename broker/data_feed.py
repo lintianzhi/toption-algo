@@ -128,10 +128,26 @@ class DataFeed:
         
         current_price = await self.get_underlying_price()
         
-        # Filter strikes: +/- 20% range is safe for OTM puts
-        strikes = [k for k in sorted_strikes if current_price * 0.7 < k < current_price * 1.05]
+        # Filter strikes: 
+        # 1. Price range: +/- 20% range is safe for OTM puts
+        # 2. Granularity: Filter out weird strikes (e.g. 429.78) which indicate adjusted contracts.
+        #    Most standard ETF options are in 0.5 or 1.0 increments.
+        #    Let's enforce 0.5 increments for safety.
         
-        contracts = [Option(self.underlying_symbol, selected_expiry, k, 'P', self.exchange) for k in strikes]
+        valid_strikes = []
+        for k in sorted_strikes:
+            # Check for range
+            if not (current_price * 0.7 < k < current_price * 1.05):
+                continue
+                
+            # Check for granularity (must be multiple of 0.5)
+            # Use small epsilon for float comparison
+            if abs(k % 0.5) > 0.01 and abs(k % 0.5 - 0.5) > 0.01:
+                continue
+                
+            valid_strikes.append(k)
+            
+        contracts = [Option(self.underlying_symbol, selected_expiry, k, 'P', self.exchange) for k in valid_strikes]
         
         # qualifyContracts fills in conId etc.
         contracts = await self.ib.qualifyContractsAsync(*contracts)
