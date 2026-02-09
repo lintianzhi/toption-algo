@@ -76,38 +76,43 @@ class RollFinder:
                 
                 if 7 <= days_diff <= max_days: # Look for rolls 1-4 weeks out
                     # Get chain for this expiry
-                    # We only need Puts with Strike <= Current Strike
-                    strikes = [k for k in chain.strikes if k <= current_contract.strike]
-                    # Filter strikes to be reasonably close (e.g. within 10%) to save requests
-                    strikes = [k for k in strikes if k > current_contract.strike * 0.9]
+                    # Filter for strikes relative to current underlying price (ATM/OTM)
+                    # Strategy: We want to roll to a strike that is <= Current Strike AND Ideally ATM or OTM relative to spot.
+                    # But most importantly, we need Credit.
                     
-                    # Request market data for these candidates
-                    # Optimization: Check top 5 strikes below current strike (highest strikes <= current)
-                    top_strikes = sorted(strikes, reverse=True)[:5] 
+                    # 1. Start with strikes <= current_strike (Defensive Roll)
+                    # 2. Also consider strikes near current spot price (ATM) if current_strike is deep ITM.
+                    #    (Rolling up/down to ATM might be better liquidity, but rolling ITM -> ATM is usually debit. 
+                    #     We stick to <= current_strike for safety, but prioritize those closest to ATM).
                     
-                    for strike in top_strikes:
+                    # Candidates: All strikes in chain <= current_contract.strike
+                    valid_strikes = [k for k in chain.strikes if k <= current_contract.strike]
+                    
+                    # Optimization: We only care about strikes that are somewhat close to ATM or current strike.
+                    # Don't scan deep deep OTM puts (which have 0 premium).
+                    # Filter: Strike > 80% of current spot price
+                    valid_strikes = [k for k in valid_strikes if k > current_price * 0.8]
+                    
+                    # Sort strikes descending (Highest first -> Closest to ATM/ITM -> Highest Premium)
+                    # We want the highest strike that gives us a credit.
+                    valid_strikes.sort(reverse=True)
+                    
+                    # Check top 10 strikes
+                    for strike in valid_strikes[:10]:
                         # Construct contract
                         from ib_insync import Option
                         candidate = Option(underlying.symbol, exp, strike, 'P', exchange)
-                        
-                        # Use wildcard qualification to find the real contract conId first
-                        # Because constructed Option might have missing fields causing 321
-                        # But qualifyContractsAsync is usually good. 
-                        # The problem is candidate[0] from qualify returns the Qualified Contract.
-                        # Let's ensure exchange is explicit.
                         
                         contracts = await self.feed.ib.qualifyContractsAsync(candidate)
                         if not contracts:
                              continue
                         candidate = contracts[0]
-                        candidate.exchange = exchange # Force SMART again just in case qualify overwrote it with primary
+                        candidate.exchange = exchange 
                         
-                        # Get Bid Price (Sell to Open)
+                        # Get Bid Price
                         cand_ticker = self.feed.ib.reqMktData(candidate, '', False, False)
                         
-                        # Wait briefly for data
-                        # Parallel wait optimization possible here?
-                        # For simplicity, sequential with timeout
+                        # Wait loop
                         w_start = datetime.now()
                         while cand_ticker.bid != cand_ticker.bid:
                              if (datetime.now() - w_start).seconds > 2:
@@ -116,14 +121,27 @@ class RollFinder:
                         
                         new_premium = cand_ticker.bid
                         
-                        # If invalid bid, skip
                         if new_premium != new_premium or new_premium <= 0:
                              continue
                         
                         net_credit = new_premium - close_cost
+                        
+                        # We are looking for ANY credit >= 0 (even flat roll is okay if it buys time)
+                        # or slightly negative if configured? (No, config says target_credit=0.0)
+                        
                         if net_credit >= target_credit:
                             # self.logger.info(f"Found Candidate: {candidate.localSymbol} (Bid: {new_premium}, Net: {net_credit:.2f})")
                             candidates.append((candidate, net_credit))
+                            
+                            # Optimization: Since we iterate strikes descending (highest premium first),
+                            # the first one we find that meets credit criteria is likely the "highest strike possible" (most aggressive/ATM).
+                            # Do we stop here for this expiry? 
+                            # Maybe we want to see if we can get MORE credit? 
+                            # Actually, higher strike = higher premium.
+                            # So the first one (highest strike) is the BEST credit we can get for this expiry.
+                            # So yes, we can break inner loop here to save time.
+                            break 
+                            
             except ValueError:
                 continue
         
@@ -132,13 +150,15 @@ class RollFinder:
             return None
 
         # 3. Select Best Candidate
-        # Strategy: Prefer safer strike (lower) if credit is positive.
-        # Candidates are tuples (contract, credit)
-        # Sort by Strike (Ascending) -> Lowest Strike first
-        # Then by Credit (Descending) -> Highest Credit second
+        # We have a list of (candidate, credit) from different expirations.
+        # Strategy:
+        # - Prioritize Credit? Or Prioritize Time (Further out)?
+        # - Usually: Roll to the nearest expiry that works? Or furthest?
+        # - Let's sort by Credit descending (Maximize premium collection).
+        # - Secondary sort: Expiry (Sooner? Later? Let's say Sooner to churn faster).
         
-        # We want the lowest possible strike that meets the credit requirement.
-        best_roll = sorted(candidates, key=lambda x: (x[0].strike, -x[1]))[0]
+        # Sort keys: 1. Credit (Desc), 2. Expiry (Asc - handled by stable sort if list was sorted by expiry)
+        best_roll = sorted(candidates, key=lambda x: x[1], reverse=True)[0]
         
-        self.logger.info(f"Best Roll Selected: {best_roll[0].localSymbol} (Strike: {best_roll[0].strike}, Credit: {best_roll[1]:.2f})")
+        self.logger.info(f"Best Roll Selected: {best_roll[0].localSymbol} (Credit: {best_roll[1]:.2f})")
         return best_roll[0]
