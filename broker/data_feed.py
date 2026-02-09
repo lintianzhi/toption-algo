@@ -116,54 +116,41 @@ class DataFeed:
 
         self.logger.info(f"Selected expiration: {selected_expiry} (Target DTE: {dte_target})")
 
-        # 3. Request contract details for PUTs on that expiration
-        # We need to find which chain(s) actually contain this expiration
-        # and gather strikes from those specific chains.
-        relevant_strikes = set()
-        for chain in valid_chains: # Use valid_chains (standard/smart)
-            if selected_expiry in chain.expirations:
-                relevant_strikes.update(chain.strikes)
+        # 3. Elegant Retrieval: Request ALL valid contracts for this expiry using a Wildcard
+        # Instead of guessing strikes and triggering Error 200, we ask IBKR:
+        # "Give me all Puts for this Symbol + Expiry + Exchange".
+        # Strike=0 in the Option constructor acts as a wildcard for reqContractDetails.
         
-        sorted_strikes = sorted(list(relevant_strikes))
+        wildcard_contract = Option(
+            symbol=self.underlying_symbol,
+            lastTradeDateOrContractMonth=selected_expiry,
+            strike=0, # Wildcard: match all strikes
+            right='P',
+            exchange=self.exchange
+        )
         
+        # This returns a list of ContractDetails objects for ACTUAL trading instruments
+        details_list = await self.ib.reqContractDetailsAsync(wildcard_contract)
+        
+        if not details_list:
+            self.logger.warning(f"No contracts found for expiry {selected_expiry}")
+            return []
+
         current_price = await self.get_underlying_price()
         
-        # Filter strikes: 
-        # 1. Price range: +/- 20% range is safe for OTM puts
-        # 2. Granularity: Prefer Integers or .5s to avoid "Error 200" on weird adjusted strikes.
+        # 4. Local Filtering
+        # Now we just filter the list of REAL contracts by our price criteria
+        valid_contracts = []
+        for d in details_list:
+            c = d.contract
+            # Filter range: +/- 20% around ATM
+            if current_price * 0.7 < c.strike < current_price * 1.05:
+                valid_contracts.append(c)
         
-        valid_strikes = []
-        for k in sorted_strikes:
-            # Check for range
-            if not (current_price * 0.7 < k < current_price * 1.05):
-                continue
-                
-            # Strict Filter: Only allow .0 and .5
-            # This drastically reduces "Error 200" by avoiding odd strikes like 578.0 if they aren't standard.
-            # Actually 578.0 IS an integer. If IBKR errors on it, it simply doesn't exist for that expiry.
-            # We can't know for sure without querying, but filtering keeps list clean.
-            if abs(k % 0.5) > 0.01: 
-                continue
-            
-            # Optimization: For high priced stocks (like QQQ > 400), maybe only scan Integers first?
-            # Let's keep 0.5 for flexibility but we could enforce Integer-only if Error 200 persists.
-                
-            valid_strikes.append(k)
-            
-        contracts = [Option(self.underlying_symbol, selected_expiry, k, 'P', self.exchange) for k in valid_strikes]
+        # Sort by strike for logic downstream
+        valid_contracts.sort(key=lambda x: x.strike)
         
-        # qualifyContracts fills in conId etc.
-        # Note: This step WILL trigger "Error 200" logs from IBKR for any strike that doesn't exist.
-        # This is expected behavior for discovery. We filter the results below.
-        contracts = await self.ib.qualifyContractsAsync(*contracts)
-        
-        # Filter out contracts that failed qualification (conId=0)
-        # This prevents "Unknown contract" warnings downstream and ensures we only trade valid instruments.
-        valid_contracts = [c for c in contracts if c.conId > 0]
-        
-        if len(valid_contracts) < len(contracts):
-            self.logger.debug(f"Filtered out {len(contracts) - len(valid_contracts)} invalid contracts.")
-            
+        self.logger.info(f"Retrieved {len(valid_contracts)} valid contracts for {selected_expiry} (Range: {valid_contracts[0].strike}-{valid_contracts[-1].strike})")
         return valid_contracts
 
 if __name__ == "__main__":
