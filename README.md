@@ -64,8 +64,8 @@ strategy:
   timezone: "America/New_York"
   schedule:
     entry_window: 
-      start: "10:00"   # Start looking for new trades
-      end: "15:30"     # Stop opening new trades
+      start_offset_minutes: 30 # 开盘后 30 分钟开始
+      end_offset_minutes: 30   # 收盘前 30 分钟停止
   entry:
     dte: 4             # Target Days to Expiration
     tiers:             # Volatility-based sizing
