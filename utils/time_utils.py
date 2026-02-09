@@ -62,29 +62,37 @@ class MarketClock:
                 self._reset_hours()
                 return
 
-            # Parse 'YYYYMMDD:HHMM-HHMM' or similar. 
-            # Note: IBKR format can vary (e.g. sometimes has multiple segments or trailing info).
-            # The split ':' gives us 'HHMM-HHMM' but sometimes it might contain more data if format changes.
-            # Example today_segment: '20250209:0930-1600' or '20250209:CLOSED'
-            
-            times_part = today_segment.split(':')[1]
-            # Handle potential comma separated sessions (e.g. 0930-1200,1300-1600) - Taking the overall range
+            self.logger.info(f"DEBUG: Found today_segment: {today_segment}")
+
+            # Parse logic
+            # Handle format like '20250209:0930-20250209:1600' or '20250209:0930-1600'
+            # Use split(':', 1) to ensure we get everything after the first date prefix
+            try:
+                times_part = today_segment.split(':', 1)[1]
+            except IndexError:
+                self.logger.error(f"Failed to split today_segment: {today_segment}")
+                return
+
+            # Handle potential comma separated sessions
             if ',' in times_part:
-                # e.g. "0930-1200,1230-1600"
                 sessions = times_part.split(',')
-                start_str = sessions[0].split('-')[0]
-                end_str = sessions[-1].split('-')[1]
+                start_part = sessions[0].split('-')[0]
+                end_part = sessions[-1].split('-')[1]
             else:
-                start_str, end_str = times_part.split('-')
+                start_part, end_part = times_part.split('-')
             
-            # Helper to extract time HHMM from strings like '0930' or '20250209:0930'
+            # Helper to extract time HHMM
             def extract_hhmm(s):
+                # If format contains date like '20250209:1600', split by colon and take last part
                 if ':' in s:
-                    s = s.split(':')[-1]
+                    return s.split(':')[-1]
+                # If it's just '1600' or '160000', take first 4
                 return s[:4]
 
-            start_str = extract_hhmm(start_str)
-            end_str = extract_hhmm(end_str)
+            start_str = extract_hhmm(start_part)
+            end_str = extract_hhmm(end_part)
+            
+            self.logger.info(f"DEBUG: Parsed start='{start_str}', end='{end_str}'")
             
             # Convert to time objects
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
