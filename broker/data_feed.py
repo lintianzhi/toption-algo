@@ -162,6 +162,11 @@ class DataFeed:
         valid_contracts = []
         for d in details_list:
             c = d.contract
+            # Force exchange to match config (SMART)
+            # reqContractDetails results might have specific primary exchange or empty exchange.
+            # We MUST set it to SMART for trading/market data.
+            c.exchange = self.exchange
+            
             # Filter range: +/- 20% around ATM
             if current_price * 0.7 < c.strike < current_price * 1.05:
                 valid_contracts.append(c)
