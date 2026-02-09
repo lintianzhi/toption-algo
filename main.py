@@ -117,6 +117,9 @@ async def run_strategy_session():
             # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
             
+            # Debug: Log all positions to verify consistency with TWS
+            # logger.info(f"Account Positions: {[f'{p.contract.localSymbol}:{p.position}' for p in positions if p.contract.symbol == underlying_symbol]}")
+            
             # --- FEATURE: Sell if Exercised (Long Stock) ---
             # If we hold the underlying stock (STK) and position > 0, it means we were assigned (Put exercised).
             # We should sell it immediately if the market is open (which it is, per market_clock check above).
