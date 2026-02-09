@@ -141,7 +141,7 @@ class OrderExecutor:
         Smart Roll Execution using Combo Order.
         Action: BUY Combo (Buy CloseLeg + Sell OpenLeg).
         Price: Negative (Credit).
-        Strategy: Start with High Credit -> Chase to Target Credit.
+        Strategy: Start with High Credit -> Chase to Target Credit (Min Credit).
         """
         # Construct Combo Contract
         contract = Contract()
@@ -165,20 +165,31 @@ class OrderExecutor:
         contract.comboLegs = [leg1, leg2]
 
         # Pricing Logic
-        # We want Credit. Price should be negative.
-        # Target: -net_credit_target
-        # Optimistic: More negative (More Credit)
+        # We want Credit. In IBKR Combo 'BUY', negative price = Credit.
+        # e.g. Price -1.00 means "I pay -1.00" = "I receive 1.00".
         
-        start_credit = net_credit_target + 0.10 # Try to get 0.10 extra credit
-        end_credit = net_credit_target
+        # Start: Try to get slightly MORE credit than the mid/market suggests?
+        # Or start at market and walk to limit?
+        # Let's start at a "Good Credit" and walk towards "Min Credit".
+        
+        # Min Credit (Floor): net_credit_target (usually 0.0)
+        min_credit = net_credit_target
+        
+        # Start Credit: Min Credit + 0.10 (Optimistic)
+        start_credit = min_credit + 0.15 
+        
+        # Convert to Combo Prices (Negative)
+        # Higher Credit = More Negative Price
+        # Lower Credit = Less Negative (closer to 0)
+        
+        start_price = -1 * abs(start_credit) # e.g. -0.15
+        end_price = -1 * abs(min_credit)     # e.g. 0.00
+        
+        # To go from -0.15 (Better) to 0.00 (Worse), we INCREASE the price (add step)
         step = 0.02
-        
-        start_price = -1 * abs(start_credit) 
-        end_price = -1 * abs(end_credit)
-        # To get from -0.10 (Start) to 0.00 (End), we INCREASE price
         price_adjustment = step 
         
-        self.logger.info(f"SmartRoll: Start {start_price} -> End {end_price} (Wait {self.wait_time}s)")
+        self.logger.info(f"SmartRoll: Start {start_price} (Credit {start_credit}) -> End {end_price} (Credit {min_credit})")
         
         current_price = start_price
         order = LimitOrder('BUY', quantity, current_price)
@@ -189,10 +200,13 @@ class OrderExecutor:
             await asyncio.sleep(self.wait_time)
             
             if trade.isDone():
+                self.logger.info(f"Roll Filled @ {trade.orderStatus.avgFillPrice}")
                 return trade
                 
-            # Check Limit (Don't pay debit if we want credit)
+            # Check Limit
+            # If current_price is already >= end_price (0.0), we can't go further (don't pay debit)
             if current_price >= end_price:
+                 self.logger.info("Roll price reached limit (0.0). Waiting...")
                  continue
                  
             new_price = round(current_price + price_adjustment, 2)
@@ -203,5 +217,9 @@ class OrderExecutor:
             order.lmtPrice = new_price
             self.ib.placeOrder(contract, order)
             current_price = new_price
+            
+        if not trade.isDone():
+            self.logger.warning("Roll timed out (not filled). Canceling to retry later.")
+            self.ib.cancelOrder(order)
             
         return trade
