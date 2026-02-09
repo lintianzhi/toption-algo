@@ -20,6 +20,10 @@ def load_config(path='config/config.yaml'):
     with open(path, 'r') as f:
         return yaml.safe_load(f)
 
+# Patch for nested event loops (Jupyter/Interactive environments)
+import nest_asyncio
+nest_asyncio.apply()
+
 async def run_strategy_session():
     """
     Runs a single session of the strategy.
