@@ -68,15 +68,16 @@ class DataFeed:
             self.logger.error(f"No option chain found for {self.underlying_symbol}.")
             return []
             
-        chain = smart_chains[0]
-
         # 2. Find the expiration date closest to dte_target
-        # expiration format in ib_insync is 'YYYYMMDD'
-        today = datetime.now()
-        
+        # Aggregate ALL expirations from all valid chains
+        all_expirations = set()
+        for chain in smart_chains:
+            all_expirations.update(chain.expirations)
+            
         # Sort expirations
-        expirations = sorted(chain.expirations)
+        expirations = sorted(list(all_expirations))
         
+        today = datetime.now()
         selected_expiry = None
         
         for exp in expirations:
@@ -102,10 +103,19 @@ class DataFeed:
         self.logger.info(f"Selected expiration: {selected_expiry} (Target DTE: {dte_target})")
 
         # 3. Request contract details for PUTs on that expiration
+        # We need to find which chain(s) actually contain this expiration
+        # and gather strikes from those specific chains.
+        relevant_strikes = set()
+        for chain in smart_chains:
+            if selected_expiry in chain.expirations:
+                relevant_strikes.update(chain.strikes)
+        
+        sorted_strikes = sorted(list(relevant_strikes))
+        
         current_price = await self.get_underlying_price()
         
         # Filter strikes: +/- 20% range is safe for OTM puts
-        strikes = [k for k in chain.strikes if current_price * 0.7 < k < current_price * 1.05]
+        strikes = [k for k in sorted_strikes if current_price * 0.7 < k < current_price * 1.05]
         
         contracts = [Option(self.underlying_symbol, selected_expiry, k, 'P', self.exchange) for k in strikes]
         
