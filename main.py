@@ -241,10 +241,13 @@ async def run_strategy_session():
                     # Execute Order (Sell to Open)
                     trade = await executor.place_order(best_contract, 'SELL', qty)
                     
-                    audit_logger.log_trade(
-                        'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
-                        entry_signal['reason'], entry_signal.get('context')
-                    )
+                    if trade:
+                        audit_logger.log_trade(
+                            'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                            entry_signal['reason'], entry_signal.get('context')
+                        )
+                    else:
+                        logger.error(f"Order placement failed for {best_contract.localSymbol} (Likely no market data). Skipping.")
 
             else:
                  logger.info("Outside Entry Window. Skipping new trades.")

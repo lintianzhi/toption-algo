@@ -135,7 +135,15 @@ class DataFeed:
         
         # qualifyContracts fills in conId etc.
         contracts = await self.ib.qualifyContractsAsync(*contracts)
-        return contracts
+        
+        # Filter out contracts that failed qualification (conId=0)
+        # This prevents "Unknown contract" warnings downstream and ensures we only trade valid instruments.
+        valid_contracts = [c for c in contracts if c.conId > 0]
+        
+        if len(valid_contracts) < len(contracts):
+            self.logger.debug(f"Filtered out {len(contracts) - len(valid_contracts)} invalid contracts.")
+            
+        return valid_contracts
 
 if __name__ == "__main__":
     # Test
