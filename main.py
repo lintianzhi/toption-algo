@@ -132,10 +132,19 @@ async def run_strategy_session():
                         sell_contract = Stock(pos.contract.symbol, 'SMART', pos.contract.currency)
                         
                         trade = await executor.place_order(sell_contract, 'SELL', abs(pos.position))
+                        
+                        # Generate Trace ID for audit linking
+                        import uuid
+                        trace_id = str(uuid.uuid4())
+                        
                         audit_logger.log_trade(
                             'CLOSE_ASSIGNMENT', sell_contract.localSymbol, abs(pos.position), trade.order.lmtPrice,
-                            "Assigned Stock - Auto Sell", {'reason': 'assignment_protection'}
+                            "Assigned Stock - Auto Sell", {'reason': 'assignment_protection'},
+                            trace_id=trace_id
                         )
+                        if trade:
+                            audit_logger.log_execution(trace_id, trade)
+                            
                         logger.info(f"Placed order to sell assigned stock: {trade}")
                     except Exception as e:
                         logger.error(f"Failed to sell assigned stock {underlying_symbol}: {e}")
@@ -188,12 +197,20 @@ async def run_strategy_session():
                     clean_contract.conId = contract.conId
                     clean_contract.exchange = 'SMART' 
                     
+                    # Generate Trace ID for audit linking
+                    import uuid
+                    trace_id = str(uuid.uuid4())
+                    
                     if signal['action'] == 'CLOSE':
                         trade = await executor.place_order(clean_contract, 'BUY', qty) # Buy to Close
+                        
                         audit_logger.log_trade(
-                            'CLOSE', clean_contract.localSymbol, qty, trade.order.lmtPrice,
-                            signal['reason'], signal.get('context')
+                            'CLOSE', clean_contract.localSymbol, qty, trade.order.lmtPrice if trade else 0,
+                            signal['reason'], signal.get('context'),
+                            trace_id=trace_id
                         )
+                        if trade:
+                            audit_logger.log_execution(trace_id, trade)
                     
                     elif signal['action'] == 'ROLL':
                         # Find Roll Candidate
@@ -210,10 +227,13 @@ async def run_strategy_session():
                                 'ROLL_COMBO', 
                                 f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", 
                                 qty, 
-                                trade_roll.order.lmtPrice,
+                                trade_roll.order.lmtPrice if trade_roll else 0,
                                 signal['reason'], 
-                                signal.get('context')
+                                signal.get('context'),
+                                trace_id=trace_id
                             )
+                            if trade_roll:
+                                audit_logger.log_execution(trace_id, trade_roll)
                         else:
                              logger.warning("No Roll Candidate found. Holding position.")
 
@@ -243,14 +263,20 @@ async def run_strategy_session():
                     
                     logger.info(f"Selected Contract to Sell: {best_contract.localSymbol} (Strike: {best_contract.strike})")
                     
+                    # Generate Trace ID for audit linking
+                    import uuid
+                    trace_id = str(uuid.uuid4())
+                    
                     # Execute Order (Sell to Open)
                     trade = await executor.place_order(best_contract, 'SELL', qty)
                     
                     if trade:
                         audit_logger.log_trade(
                             'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
-                            entry_signal['reason'], entry_signal.get('context')
+                            entry_signal['reason'], entry_signal.get('context'),
+                            trace_id=trace_id
                         )
+                        audit_logger.log_execution(trace_id, trade)
                     else:
                         logger.error(f"Order placement failed for {best_contract.localSymbol} (Likely no market data). Skipping.")
 
