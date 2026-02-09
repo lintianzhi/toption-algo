@@ -222,7 +222,24 @@ async def run_strategy_session():
                     import uuid
                     trace_id = str(uuid.uuid4())
                     
+                    # === Pre-flight Check Helper ===
+                    async def verify_position(target_conId, required_qty):
+                        # Force refresh positions to handle race conditions (e.g. manual close or stop loss hit during calculation)
+                        fresh_positions = await connector.ib.reqPositionsAsync()
+                        # Find position for this specific conId
+                        match = next((p for p in fresh_positions if p.contract.conId == target_conId), None)
+                        current_qty = abs(match.position) if match else 0.0
+                        
+                        if current_qty < required_qty:
+                            logger.warning(f"Position Mismatch for {target_conId}! Expected {required_qty}, Found {current_qty}. Skipping action.")
+                            return False
+                        return True
+
                     if signal['action'] == 'CLOSE':
+                        # Double check before placing order
+                        if not await verify_position(clean_contract.conId, qty):
+                            continue
+                            
                         trade = await executor.place_order(clean_contract, 'BUY', qty) # Buy to Close
                         
                         audit_logger.log_trade(
@@ -239,6 +256,10 @@ async def run_strategy_session():
                         roll_candidate = await roll_finder.find_best_roll(clean_contract, underlying_price)
                         
                         if roll_candidate:
+                            # Double check before executing Roll (Scanning took time!)
+                            if not await verify_position(clean_contract.conId, qty):
+                                continue
+
                             logger.info(f"Selected Roll Candidate: {roll_candidate.localSymbol}")
                             
                             # Execute Roll as a Single Combo Order (Atomic)
@@ -306,6 +327,24 @@ async def run_strategy_session():
                     best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
                     
                     logger.info(f"Selected Contract to Sell: {best_contract.localSymbol} (Strike: {best_contract.strike})")
+                    
+                    # Pre-flight Check for Entry: Do we still need this position?
+                    # Refresh positions to ensure we don't double open if a previous loop just filled something.
+                    fresh_positions = await connector.ib.reqPositionsAsync()
+                    # Filter for underlying options
+                    fresh_opt_positions = [p for p in fresh_positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
+                    
+                    # Re-verify signal condition (simplistic check: total quantity)
+                    # We reuse logic from SignalGenerator, or just check if total qty is still below target?
+                    # Let's trust SignalGenerator's context which had 'current_qty'.
+                    # If fresh total > context['current_qty'], abort.
+                    
+                    fresh_total_qty = sum(abs(p.position) for p in fresh_opt_positions)
+                    expected_qty_at_signal = entry_signal['context']['current_qty']
+                    
+                    if fresh_total_qty > expected_qty_at_signal:
+                         logger.warning(f"Entry Pre-flight Mismatch: Total Qty changed from {expected_qty_at_signal} to {fresh_total_qty}. Skipping Entry.")
+                         continue
                     
                     # Generate Trace ID for audit linking
                     import uuid
