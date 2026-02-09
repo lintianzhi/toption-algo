@@ -9,23 +9,22 @@ class MarketClock:
         # Default to US/Eastern for US Markets
         self.timezone_str = config.get('strategy', {}).get('timezone', 'America/New_York')
         self.tz = pytz.timezone(self.timezone_str)
-        self.market_close_time = None # Will be updated dynamically from IBKR
-        self.market_open_time = None
         
-        # Parse schedule from config
+        self.market_open_time = None
+        self.market_close_time = None
+        
+        # Parse schedule offsets from config
         schedule = config.get('strategy', {}).get('schedule', {})
-        self.entry_start = self._parse_time(schedule.get('entry_window', {}).get('start', '10:00'))
-        self.entry_end = self._parse_time(schedule.get('entry_window', {}).get('end', '15:30'))
-        self.close_start = self._parse_time(schedule.get('close_window', {}).get('start', '09:30'))
-        self.close_end = self._parse_time(schedule.get('close_window', {}).get('end', '15:55'))
-
-    def _parse_time(self, time_str):
-        """Parse HH:MM string to time object."""
-        try:
-            return datetime.strptime(time_str, "%H:%M").time()
-        except ValueError:
-            self.logger.error(f"Invalid time format in config: {time_str}. Using default.")
-            return time(10, 0)
+        self.entry_start_offset = schedule.get('entry_window', {}).get('start_offset_minutes', 30)
+        self.entry_end_offset = schedule.get('entry_window', {}).get('end_offset_minutes', 30)
+        self.close_start_offset = schedule.get('close_window', {}).get('start_offset_minutes', 0)
+        self.close_end_offset = schedule.get('close_window', {}).get('end_offset_minutes', 5)
+        
+        # Calculated dynamic windows (updated daily)
+        self.entry_window_start = None
+        self.entry_window_end = None
+        self.close_window_start = None
+        self.close_window_end = None
 
     def get_current_time(self):
         """Returns current time in market timezone."""
@@ -34,7 +33,7 @@ class MarketClock:
     async def update_market_hours(self, connector, contract):
         """
         Fetch today's trading hours from IBKR contract details.
-        This handles holidays and early closes (e.g., Christmas Eve).
+        Calculates dynamic trading windows based on offsets.
         """
         try:
             details = await connector.ib.reqContractDetailsAsync(contract)
@@ -55,14 +54,12 @@ class MarketClock:
             
             if not today_segment:
                 self.logger.warning(f"No trading hours found for today ({today_str}). Market likely closed.")
-                self.market_open_time = None
-                self.market_close_time = None
+                self._reset_hours()
                 return
 
             if 'CLOSED' in today_segment:
                 self.logger.info(f"Market is CLOSED today ({today_str}).")
-                self.market_open_time = None
-                self.market_close_time = None
+                self._reset_hours()
                 return
 
             # Parse 'YYYYMMDD:HHMM-HHMM' -> '0930-1600'
@@ -73,10 +70,40 @@ class MarketClock:
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
             self.market_close_time = datetime.strptime(end_str, "%H%M").time()
             
-            self.logger.info(f"Market Hours for {today_str}: Open {self.market_open_time}, Close {self.market_close_time} ({self.timezone_str})")
+            self._calculate_windows()
+            
+            self.logger.info(f"Market Hours for {today_str}: {self.market_open_time}-{self.market_close_time}")
+            self.logger.info(f"Entry Window: {self.entry_window_start}-{self.entry_window_end}")
+            self.logger.info(f"Close Window: {self.close_window_start}-{self.close_window_end}")
 
         except Exception as e:
             self.logger.error(f"Error fetching market hours: {e}")
+            self._reset_hours()
+
+    def _reset_hours(self):
+        self.market_open_time = None
+        self.market_close_time = None
+        self.entry_window_start = None
+        self.entry_window_end = None
+        self.close_window_start = None
+        self.close_window_end = None
+
+    def _calculate_windows(self):
+        """Calculate effective start/end times based on offsets."""
+        if not self.market_open_time or not self.market_close_time:
+            return
+
+        today = datetime.now().date()
+        dt_open = datetime.combine(today, self.market_open_time)
+        dt_close = datetime.combine(today, self.market_close_time)
+        
+        # Calculate Entry Window
+        self.entry_window_start = (dt_open + timedelta(minutes=self.entry_start_offset)).time()
+        self.entry_window_end = (dt_close - timedelta(minutes=self.entry_end_offset)).time()
+        
+        # Calculate Close/Manage Window
+        self.close_window_start = (dt_open + timedelta(minutes=self.close_start_offset)).time()
+        self.close_window_end = (dt_close - timedelta(minutes=self.close_end_offset)).time()
 
     def is_market_open(self):
         """Check if market is currently open based on IBKR hours."""
@@ -87,31 +114,17 @@ class MarketClock:
         return self.market_open_time <= now <= self.market_close_time
 
     def can_trade_entry(self):
-        """Check if we are within the configured entry window."""
-        if not self.is_market_open():
+        """Check if we are within the calculated entry window."""
+        if not self.is_market_open() or not self.entry_window_start or not self.entry_window_end:
             return False
             
         now = self.get_current_time().time()
-        # Handle early close logic: 
-        # If market closes early (e.g. 13:00), we should stop entry earlier too.
-        # But config entry_end might be 15:30. We take the min.
-        
-        effective_end = self.entry_end
-        if self.market_close_time and self.market_close_time < self.entry_end:
-            # Shift back entry end by same margin? Or just stop at close?
-            # Safer to stop 30 mins before actual close.
-            # Convert to datetime for math
-            today = datetime.now().date()
-            dt_close = datetime.combine(today, self.market_close_time)
-            dt_effective = dt_close - timedelta(minutes=30)
-            effective_end = dt_effective.time()
-            
-        return self.entry_start <= now <= effective_end
+        return self.entry_window_start <= now <= self.entry_window_end
 
     def can_manage_positions(self):
-        """Check if we are within the window to manage (close/roll) positions."""
-        if not self.is_market_open():
+        """Check if we are within the calculated close/manage window."""
+        if not self.is_market_open() or not self.close_window_start or not self.close_window_end:
             return False
         
         now = self.get_current_time().time()
-        return self.close_start <= now <= self.close_end
+        return self.close_window_start <= now <= self.close_window_end

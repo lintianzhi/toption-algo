@@ -15,11 +15,11 @@ strategy:
     max_chase_attempts: 10     # 最大追单尝试次数 (总时间 = wait * attempts)
   schedule:
     entry_window: 
-      start: "10:00" # 开盘后半小时开始检查开仓
-      end: "15:30"   # 收盘前半小时停止开仓
+      start_offset_minutes: 30 # 开盘后 N 分钟开始检查开仓
+      end_offset_minutes: 30   # 收盘前 N 分钟停止开仓
     close_window:
-      start: "09:30" # 开盘即开始监控平仓/风控
-      end: "15:55"   # 收盘前5分钟强制结束所有操作
+      start_offset_minutes: 0  # 开盘即开始监控平仓/风控
+      end_offset_minutes: 5    # 收盘前 N 分钟强制结束所有操作
   entry:
     dte: 4             # Days to Expiration (卖4个工作日后的期权)
     frequency: "daily" # 检查频率
