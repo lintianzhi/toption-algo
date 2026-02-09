@@ -146,6 +146,11 @@ async def run_strategy_session():
             # 5. Check Exit/Roll Signals for Existing Positions (Manage Risk)
             for pos in underlying_opt_positions:
                 contract = pos.contract
+                
+                # Sanitize contract for Market Data request to avoid Error 321
+                # Position contracts might have empty exchange.
+                contract.exchange = 'SMART' 
+                
                 # Get detailed Greeks/Price for this option
                 opt_ticker = connector.ib.reqMktData(contract, '', False, False)
                 await asyncio.sleep(0.5) # Wait for tick
