@@ -126,9 +126,14 @@ async def run_strategy_session():
                     logger.warning(f"ASSIGNMENT DETECTED: Holding {pos.position} shares of {underlying_symbol}. Selling to close...")
                     # Close the stock position
                     try:
-                        trade = await executor.place_order(pos.contract, 'SELL', abs(pos.position))
+                        # Construct a CLEAN contract with SMART routing.
+                        # Do not use pos.contract directly as it may specify a direct exchange (e.g. NASDAQ) triggers TWS warnings.
+                        from ib_insync import Stock
+                        sell_contract = Stock(pos.contract.symbol, 'SMART', pos.contract.currency)
+                        
+                        trade = await executor.place_order(sell_contract, 'SELL', abs(pos.position))
                         audit_logger.log_trade(
-                            'CLOSE_ASSIGNMENT', pos.contract.localSymbol, abs(pos.position), trade.order.lmtPrice,
+                            'CLOSE_ASSIGNMENT', sell_contract.localSymbol, abs(pos.position), trade.order.lmtPrice,
                             "Assigned Stock - Auto Sell", {'reason': 'assignment_protection'}
                         )
                         logger.info(f"Placed order to sell assigned stock: {trade}")
