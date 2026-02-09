@@ -34,28 +34,44 @@ class SignalGenerator:
             None if no action.
             Dict {'action': 'OPEN', 'qty': int, 'strike': float, 'dte': int, 'context': dict} if actionable.
         """
-        # Calculate current total quantity for QQQ Puts
-        current_qty = sum(abs(pos.position) for pos in existing_positions)
+        # Calculate current total quantity for underlying Puts
+        current_qty = 0
         
-        tier = self.get_tier(vxn_value)
-        target_qty = tier['qty']
+        # Determine current tier based on VXN
+        tier_info = None
+        for tier in self.tiers:
+            vxn_min = tier['vxn_min']
+            vxn_max = tier['vxn_max']
+            if vxn_min <= vxn_value < vxn_max:
+                tier_info = tier
+                break
+        
+        if not tier_info:
+            self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
+            tier_info = self.tiers[0]
+            
+        target_qty = tier_info['qty']
+        
+        # Calculate current open positions
+        # Assuming existing_positions contains only relevant OPT positions
+        current_qty = sum(abs(p.position) for p in existing_positions)
         
         # Logic: Only open if we are below the target quantity for this tier
         if current_qty >= target_qty:
             return None
 
         qty_to_open = target_qty - current_qty
-        otm_pct = tier['otm_pct']
+        otm_pct = tier_info['otm_pct']
         
         # Calculate Target Strike
         # Put Strike = Current Price * (1 + otm_pct)
-        raw_strike = current_price * (1 + otm_pct)
+        # For Puts, otm_pct should be negative (e.g. -0.05 for 5% OTM)
+        target_strike_raw = current_price * (1 + otm_pct)
         
-        if otm_pct < 0:
-            target_strike = math.floor(raw_strike)
-        else:
-            target_strike = round(raw_strike)
-
+        # Round strike to nearest integer (or 0.5? strict integer for QQQ is common)
+        # IBKR strikes are usually 0.5 or 1.0 increments. Let's round to nearest 1.
+        target_strike = round(target_strike_raw)
+        
         return {
             'action': 'OPEN',
             'qty': int(qty_to_open),

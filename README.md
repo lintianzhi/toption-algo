@@ -1,11 +1,13 @@
 # Topion Algo - Automated Options Trading Strategy
 
-An automated trading bot for implementing a Short Put options strategy on QQQ, utilizing IBKR (Interactive Brokers) via `ib_insync`.
+An automated trading bot for implementing a Short Put options strategy on a configurable underlying (default: QQQ), utilizing IBKR (Interactive Brokers) via `ib_insync`.
 
 ## Features
 
-- **Short Put Strategy**: Automatically sells QQQ Put options based on VXN volatility levels.
-- **Dynamic Sizing**: Adjusts position size (contracts) based on VXN tiers.
+- **Short Put Strategy**: Automatically sells Put options based on volatility levels (e.g. QQQ/VXN).
+- **Configurable Symbol**: Easily switch underlying asset and volatility index in `config.yaml`.
+- **Assignment Protection**: Automatically detects and sells assigned stock positions (Long Stock) immediately.
+- **Dynamic Sizing**: Adjusts position size (contracts) based on Volatility tiers.
 - **Risk Management**:
   - **Take Profit**: Closes position at 90% profit (and low residual value).
   - **Stop Loss**: Monitors Delta; forces exit if Delta > 0.85 (deep ITM).
@@ -52,6 +54,12 @@ account:
   id: "U1234567"       # Your IBKR Account ID
   max_cash_usage: 0.8  # Max 80% capital deployment
 
+symbol:
+  underlying: "QQQ"    # Underlying Asset (e.g. SPY, IWM)
+  volatility_index: "VXN" # Corresponding Volatility Index (e.g. VIX, RVX)
+  exchange: "SMART"
+  currency: "USD"
+
 strategy:
   timezone: "America/New_York"
   schedule:
@@ -81,7 +89,7 @@ strategy:
 The bot will:
 1. Connect to IBKR.
 2. Fetch market hours for the day.
-3. Enter a loop to monitor QQQ price, VXN, and your positions.
+3. Enter a loop to monitor Underlying price, Volatility Index, and your positions.
 4. Execute trades automatically based on signals.
 
 ## Project Structure

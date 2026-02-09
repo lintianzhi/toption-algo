@@ -48,7 +48,7 @@ async def run_strategy_session():
         await asyncio.sleep(60) 
         return True # Restart
 
-    feed = DataFeed(connector)
+    feed = DataFeed(connector, config)
     executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
     roll_finder = RollFinder(feed, config)
@@ -56,8 +56,8 @@ async def run_strategy_session():
     
     # Wait for market details on startup
     try:
-        qqq_contract = feed.qqq_contract
-        await market_clock.update_market_hours(connector, qqq_contract)
+        underlying_contract = feed.underlying_contract
+        await market_clock.update_market_hours(connector, underlying_contract)
     except Exception as e:
         logger.error(f"Failed to fetch market hours: {e}")
         # Might be TWS offline or no data. Retry later.
@@ -69,6 +69,8 @@ async def run_strategy_session():
 
     # Tracking for Daily Restart
     last_check_date = datetime.now().date()
+    
+    underlying_symbol = config['symbol']['underlying']
 
     while True:
         try:
@@ -103,17 +105,37 @@ async def run_strategy_session():
                 continue
 
             # 3. Get Data
-            qqq_price = await feed.get_underlying_price()
+            underlying_price = await feed.get_underlying_price()
             vxn_value = await feed.get_vxn() 
             
-            logger.info(f"Market Check: QQQ={qqq_price}, VXN={vxn_value}")
+            logger.info(f"Market Check: {underlying_symbol}={underlying_price}, Vol={vxn_value}")
             
             # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
-            qqq_positions = [p for p in positions if p.contract.symbol == 'QQQ' and p.contract.secType == 'OPT']
+            
+            # --- FEATURE: Sell if Exercised (Long Stock) ---
+            # If we hold the underlying stock (STK) and position > 0, it means we were assigned (Put exercised).
+            # We should sell it immediately if the market is open (which it is, per market_clock check above).
+            stock_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'STK']
+            for pos in stock_positions:
+                if pos.position > 0:
+                    logger.warning(f"ASSIGNMENT DETECTED: Holding {pos.position} shares of {underlying_symbol}. Selling to close...")
+                    # Close the stock position
+                    try:
+                        trade = await executor.place_order(pos.contract, 'SELL', abs(pos.position))
+                        audit_logger.log_trade(
+                            'CLOSE_ASSIGNMENT', pos.contract.localSymbol, abs(pos.position), trade.order.lmtPrice,
+                            "Assigned Stock - Auto Sell", {'reason': 'assignment_protection'}
+                        )
+                        logger.info(f"Placed order to sell assigned stock: {trade}")
+                    except Exception as e:
+                        logger.error(f"Failed to sell assigned stock {underlying_symbol}: {e}")
+
+            # Filter for Option positions on the underlying
+            underlying_opt_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
             
             # 5. Check Exit/Roll Signals for Existing Positions (Manage Risk)
-            for pos in qqq_positions:
+            for pos in underlying_opt_positions:
                 contract = pos.contract
                 # Get detailed Greeks/Price for this option
                 opt_ticker = connector.ib.reqMktData(contract, '', False, False)
@@ -130,7 +152,7 @@ async def run_strategy_session():
                     'delta': current_delta
                 }
                 
-                signal = strategy.check_exit_signal(pos_data, qqq_price, current_delta, datetime.now())
+                signal = strategy.check_exit_signal(pos_data, underlying_price, current_delta, datetime.now())
                 
                 if signal:
                     logger.info(f"Signal Generated: {signal} for {contract.localSymbol}")
@@ -146,7 +168,7 @@ async def run_strategy_session():
                     elif signal['action'] == 'ROLL':
                         # Find Roll Candidate
                         logger.info("Executing ROLL logic...")
-                        roll_candidate = await roll_finder.find_best_roll(contract, qqq_price)
+                        roll_candidate = await roll_finder.find_best_roll(contract, underlying_price)
                         
                         if roll_candidate:
                             logger.info(f"Selected Roll Candidate: {roll_candidate.localSymbol}")
@@ -168,7 +190,7 @@ async def run_strategy_session():
             # 6. Check Entry Signal (Only inside Entry Window)
             if market_clock.can_trade_entry():
                 # Let SignalGenerator decide if we need more positions
-                entry_signal = strategy.check_entry_signal(qqq_price, vxn_value, qqq_positions)
+                entry_signal = strategy.check_entry_signal(underlying_price, vxn_value, underlying_opt_positions)
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
                     logger.info(f"Entry Signal: {entry_signal}")
