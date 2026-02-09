@@ -16,14 +16,38 @@ class OrderExecutor:
     async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None):
         """
         Places a limit order with smart chasing logic (Passive -> Aggressive).
-        
-        Args:
-            contract: IB Contract
-            action: 'BUY' or 'SELL'
-            quantity: Float/Int
-            limit_price: Hard limit price (Worst case). If None, uses Market Price with protection.
         """
         self.ib.qualifyContracts(contract)
+        
+        # --- Handle Stock Assignment Sell specifically ---
+        # If it's a Stock Sell (likely assignment), just dump it at Mid/Bid to clear fast.
+        # Avoid complex chasing if spread is tight, or just use simpler logic.
+        if contract.secType == 'STK' and action == 'SELL':
+             # Simple MARKET or Aggressive Limit for stock dump
+             # To be safe and avoid "Market orders not allowed" on some instruments/sessions, use marketable limit.
+             ticker = self.ib.reqMktData(contract, '', False, False)
+             await asyncio.sleep(1) # Wait for data
+             
+             price = ticker.bid if ticker.bid > 0 else ticker.last
+             if price <= 0: price = ticker.close # Fallback
+             
+             # Undercut slightly to ensure fill
+             limit_price = round(price * 0.995, 2) 
+             
+             self.logger.info(f"Auto-Sell Stock {contract.symbol}: Placing Limit Sell @ {limit_price} (Marketable)")
+             order = LimitOrder(action, quantity, limit_price)
+             trade = self.ib.placeOrder(contract, order)
+             
+             # Wait for fill loop
+             for _ in range(20):
+                 await asyncio.sleep(1)
+                 if trade.isDone():
+                     return trade
+             
+             self.logger.warning("Stock Sell timed out (partial/no fill).")
+             return trade
+
+        # --- Standard Option Logic (Smart Chasing) ---
         
         # 1. Get Market Data
         ticker = self.ib.reqMktData(contract, '', False, False)
