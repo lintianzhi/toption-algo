@@ -89,10 +89,18 @@ class RollFinder:
                         # Construct contract
                         from ib_insync import Option
                         candidate = Option(underlying.symbol, exp, strike, 'P', exchange)
+                        
+                        # Use wildcard qualification to find the real contract conId first
+                        # Because constructed Option might have missing fields causing 321
+                        # But qualifyContractsAsync is usually good. 
+                        # The problem is candidate[0] from qualify returns the Qualified Contract.
+                        # Let's ensure exchange is explicit.
+                        
                         contracts = await self.feed.ib.qualifyContractsAsync(candidate)
                         if not contracts:
                              continue
                         candidate = contracts[0]
+                        candidate.exchange = exchange # Force SMART again just in case qualify overwrote it with primary
                         
                         # Get Bid Price (Sell to Open)
                         cand_ticker = self.feed.ib.reqMktData(candidate, '', False, False)
