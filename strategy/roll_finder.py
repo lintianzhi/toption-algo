@@ -76,21 +76,33 @@ class RollFinder:
                 continue # No options for this date (e.g. weekend/holiday)
                 
             # Filter contracts for this date
-            # 1. Strike <= Current Strike (Defensive)
-            # 2. Strike near ATM (Max premium)
+            # Strategy: Prioritize ATM/OTM relative to CURRENT SPOT PRICE.
+            # We want to roll our ITM position to a new position that is ideally ATM or OTM,
+            # clearing the risk, provided we can do it for a Credit.
+            
+            # Candidates: Strikes <= Current Spot Price (OTM Puts)
+            # We allow strikes slightly above spot (ITM) only if we can't get credit otherwise?
+            # User instruction: "Look at daily ATM options".
+            # So we focus on strikes around Spot Price.
+            
+            # Let's collect all strikes <= Spot Price * 1.02 (Allow slight ITM)
+            # And definitely <= Current Strike (We don't want to roll UP into deeper ITM)
             
             daily_candidates = []
+            max_allowed_strike = min(current_contract.strike, current_price * 1.02) # Cap at current strike or slightly ITM
+            
             for d in details:
                 c = d.contract
-                if c.strike <= current_contract.strike and c.strike > current_price * 0.8:
+                # Filter: Strike must be safe (<= max_allowed) AND reasonable (> 80% spot)
+                if c.strike <= max_allowed_strike and c.strike > current_price * 0.8:
                     daily_candidates.append(c)
             
-            # Sort descending to check ATM/High strike first
+            # Sort descending: Highest Strike (Closest to ATM/ITM) first.
+            # This maximizes Premium. We want the highest strike that still gives a credit.
             daily_candidates.sort(key=lambda x: x.strike, reverse=True)
             
-            # Check for Credit in this day's candidates
-            # Check top 5 strikes to save time
-            for cand in daily_candidates[:5]:
+            # Check top 10 strikes
+            for cand in daily_candidates[:10]:
                 # Qualify/Fix Exchange
                 cand.exchange = self.config['symbol']['exchange']
                 
