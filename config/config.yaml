@@ -49,8 +49,7 @@ strategy:
       max_delta: 0.85      # 绝对 Delta > 0.85
     time_exit:
       enabled: true
-      hour: 15             # 收盘前时间 (例如 15:45)
-      minute: 45
+      minutes_before_close: 15 # 收盘前 N 分钟平仓 (例如 15:45 if close is 16:00)
 
 ibkr:
   host: "127.0.0.1"

@@ -216,7 +216,13 @@ async def run_strategy_session():
                     'delta': current_delta
                 }
                 
-                signal = strategy.check_exit_signal(pos_data, underlying_price, current_delta, datetime.now())
+                signal = strategy.check_exit_signal(
+                    pos_data, 
+                    underlying_price, 
+                    current_delta, 
+                    market_clock.get_current_time(), # Use market timezone
+                    market_close_time=market_clock.market_close_time # Pass dynamic close time
+                )
                 
                 if signal:
                     logger.info(f"Signal Generated: {signal} for {contract.localSymbol}")

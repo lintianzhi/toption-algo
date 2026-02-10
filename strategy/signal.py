@@ -1,6 +1,6 @@
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 
 class SignalGenerator:
     def __init__(self, config):
@@ -88,7 +88,7 @@ class SignalGenerator:
             }
         }
 
-    def check_exit_signal(self, position, current_price, current_delta, time_now):
+    def check_exit_signal(self, position, current_price, current_delta, time_now, market_close_time=None):
         """
         Checks CLOSE or ROLL signals for an existing position.
         """
@@ -126,6 +126,31 @@ class SignalGenerator:
                     'context': {
                         'current_delta': round(current_delta, 4),
                         'sl_threshold': sl_config['max_delta']
+                    }
+                }
+
+        # CLOSE Condition 3: Time Exit (Relative to Close)
+        time_exit_config = self.close_config.get('time_exit', {})
+        if time_exit_config.get('enabled') and market_close_time:
+            mins_before = time_exit_config.get('minutes_before_close', 15)
+            
+            # Combine date from time_now with market_close_time
+            close_dt = datetime.combine(time_now.date(), market_close_time)
+            
+            # Ensure timezone awareness matches time_now
+            if time_now.tzinfo:
+                close_dt = close_dt.replace(tzinfo=time_now.tzinfo)
+                
+            deadline_dt = close_dt - timedelta(minutes=mins_before)
+            
+            if time_now >= deadline_dt:
+                return {
+                    'action': 'CLOSE',
+                    'reason': 'TIME_EXIT',
+                    'context': {
+                        'time_now': str(time_now.time()),
+                        'deadline': str(deadline_dt.time()),
+                        'minutes_before_close': mins_before
                     }
                 }
 
