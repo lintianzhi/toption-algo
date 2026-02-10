@@ -21,7 +21,7 @@ strategy:
       start_offset_minutes: 0  # 开盘即开始监控平仓/风控
       end_offset_minutes: 5    # 收盘前 N 分钟强制结束所有操作
   entry:
-    dte: 4             # Days to Expiration (卖4个工作日后的期权)
+    dte: 3             # Days to Expiration (卖4个工作日后的期权)
     frequency: "daily" # 检查频率
     tiers:             # VXN 分档逻辑
       # qty: 目标总持仓手数 (Target Total Position)
@@ -54,7 +54,8 @@ strategy:
 
 ibkr:
   host: "127.0.0.1"
-  port: 7497 # 7497 (Paper) or 7496 (Live)
+  port: 7497 # TWS: 7497 (Paper) or 7496 (Live)
+#  port: 4002 # GATEWAY: 4002 (Paper)
   client_id: 1
 
 logging:
