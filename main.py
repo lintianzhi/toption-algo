@@ -75,6 +75,9 @@ async def run_strategy_session():
     last_check_date = datetime.now().date()
     
     underlying_symbol = config['symbol']['underlying']
+    
+    # State tracking for clean logs
+    last_positions_summary = None
 
     while True:
         try:
@@ -117,8 +120,16 @@ async def run_strategy_session():
             # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
             
-            # Debug: Log all positions to verify consistency with TWS
-            # logger.info(f"Account Positions: {[f'{p.contract.localSymbol}:{p.position}' for p in positions if p.contract.symbol == underlying_symbol]}")
+            # Debug: Log positions only on change to avoid spam
+            current_positions_summary = sorted([
+                f"{p.contract.localSymbol}:{p.position}" 
+                for p in positions 
+                if p.contract.symbol == underlying_symbol
+            ])
+            
+            if current_positions_summary != last_positions_summary:
+                logger.info(f"Account Positions: {current_positions_summary}")
+                last_positions_summary = current_positions_summary
             
             # --- FEATURE: Sell if Exercised (Long Stock) ---
             # If we hold the underlying stock (STK) and position > 0, it means we were assigned (Put exercised).
