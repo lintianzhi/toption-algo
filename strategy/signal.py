@@ -130,8 +130,12 @@ class SignalGenerator:
                 }
 
         # CLOSE Condition 3: Time Exit (Relative to Close)
+        # ONLY apply to positions expiring TODAY (0DTE)
         time_exit_config = self.close_config.get('time_exit', {})
-        if time_exit_config.get('enabled') and market_close_time:
+        expiry_str = position.get('expiry', '')
+        today_str = time_now.strftime('%Y%m%d')
+
+        if time_exit_config.get('enabled') and market_close_time and expiry_str == today_str:
             mins_before = time_exit_config.get('minutes_before_close', 15)
             
             # Combine date from time_now with market_close_time
@@ -146,11 +150,12 @@ class SignalGenerator:
             if time_now >= deadline_dt:
                 return {
                     'action': 'CLOSE',
-                    'reason': 'TIME_EXIT',
+                    'reason': 'TIME_EXIT_0DTE',
                     'context': {
                         'time_now': str(time_now.time()),
                         'deadline': str(deadline_dt.time()),
-                        'minutes_before_close': mins_before
+                        'minutes_before_close': mins_before,
+                        'expiry': expiry_str
                     }
                 }
 
