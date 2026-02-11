@@ -171,7 +171,12 @@ async def run_strategy_session():
 
             was_connected = True
 
-            # 1.1 Recovery: Ensure Market Times are Set
+            # 1.1 Telegram Watchdog
+            if bot and not bot.is_running():
+                logger.error("Telegram Bot Polling has stopped! Restarting session to recover.")
+                return True # Restart session
+
+            # 1.2 Recovery: Ensure Market Times are Set
             if not market_clock.is_time_data_ready():
                 logger.info("Attempting to fetch missing Market Hours...")
                 try:

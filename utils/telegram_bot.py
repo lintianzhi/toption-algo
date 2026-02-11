@@ -84,6 +84,12 @@ class TelegramBot:
             except Exception as e:
                 logger.error(f"Failed to send Telegram message to {user_id}: {e}")
 
+    def is_running(self):
+        """Check if the updater is actually polling."""
+        if self.application and self.application.updater:
+            return self.application.updater.running
+        return False
+
     # --- Command Handlers ---
 
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
