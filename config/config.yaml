@@ -60,3 +60,7 @@ ibkr:
 logging:
   level: "INFO"
   file: "data/logs/trading.log"
+
+telegram:
+  token: "" # 您的 Telegram Bot Token
+  allowed_users: [] # 允许控制机器人的 User ID 列表 (例如: [12345678, 87654321])
