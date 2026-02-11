@@ -406,9 +406,22 @@ async def run_strategy_session():
                                 if bot: await bot.send_message("Roll Order Failed.", level='ALERT')
 
                         else:
-                             msg = f"Roll Failed: No candidate found for {clean_contract.localSymbol}. Risk remains!"
+                             msg = f"Roll Failed: No candidate found for {clean_contract.localSymbol}. Closing position to mitigate risk."
                              logger.warning(msg)
                              if bot: await bot.send_message(msg, level='ALERT')
+                             
+                             # Fallback to CLOSE
+                             trade = await executor.place_order(clean_contract, 'BUY', qty)
+                             
+                             audit_logger.log_trade(
+                                 'CLOSE_FORCE', clean_contract.localSymbol, qty, 
+                                 trade.order.lmtPrice if trade else 0,
+                                 "Roll Failed - Forced Close", 
+                                 signal.get('context'), 
+                                 trace_id=trace_id
+                             )
+                             if trade: 
+                                 audit_logger.log_execution(trace_id, trade)
 
             # 6. Check Entry Signal (Only if Market Active)
             if is_market_active and market_clock.can_trade_entry():
