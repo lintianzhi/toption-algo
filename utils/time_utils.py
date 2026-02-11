@@ -62,18 +62,14 @@ class MarketClock:
                 self._reset_hours()
                 return
 
-            self.logger.debug(f"DEBUG: Found today_segment: {today_segment}")
-
             # Parse logic
-            # Handle format like '20250209:0930-20250209:1600' or '20250209:0930-1600'
-            # Use split(':', 1) to ensure we get everything after the first date prefix
             try:
                 times_part = today_segment.split(':', 1)[1]
             except IndexError:
                 self.logger.error(f"Failed to split today_segment: {today_segment}")
                 return
 
-            # Handle potential comma separated sessions
+            # Handle potential comma separated sessions (take last session close)
             if ',' in times_part:
                 sessions = times_part.split(',')
                 start_part = sessions[0].split('-')[0]
@@ -83,16 +79,12 @@ class MarketClock:
             
             # Helper to extract time HHMM
             def extract_hhmm(s):
-                # If format contains date like '20250209:1600', split by colon and take last part
                 if ':' in s:
                     return s.split(':')[-1]
-                # If it's just '1600' or '160000', take first 4
                 return s[:4]
 
             start_str = extract_hhmm(start_part)
             end_str = extract_hhmm(end_part)
-            
-            # self.logger.info(f"DEBUG: Parsed start='{start_str}', end='{end_str}'")
             
             # Convert to time objects
             self.market_open_time = datetime.strptime(start_str, "%H%M").time()
@@ -160,3 +152,7 @@ class MarketClock:
         
         now = self.get_current_time().time()
         return self.close_window_start <= now <= self.close_window_end
+    
+    def is_time_data_ready(self):
+        """Check if we have successfully loaded market hours."""
+        return self.market_close_time is not None

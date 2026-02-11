@@ -13,31 +13,23 @@ class SignalGenerator:
     def get_tier(self, vxn_value):
         """
         Determines the trading tier based on VXN value.
-        Returns: dict with 'qty' and 'otm_pct'
         """
         for tier in self.tiers:
-            # Handle open-ended ranges (e.g. 45+)
             vxn_min = tier.get('vxn_min', 0)
             vxn_max = tier.get('vxn_max', 9999)
             
             if vxn_min <= vxn_value < vxn_max:
                 return tier
         
-        # Default fallback (should not happen if config covers all ranges)
         self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
         return self.tiers[0]
 
     def check_entry_signal(self, current_price, vxn_value, existing_positions):
         """
         Checks if we should open a NEW position.
-        Returns: 
-            None if no action.
-            Dict {'action': 'OPEN', 'qty': int, 'strike': float, 'dte': int, 'context': dict} if actionable.
         """
-        # Calculate current total quantity for underlying Puts
         current_qty = 0
         
-        # Determine current tier based on VXN
         tier_info = None
         for tier in self.tiers:
             vxn_min = tier['vxn_min']
@@ -51,25 +43,15 @@ class SignalGenerator:
             tier_info = self.tiers[0]
             
         target_qty = tier_info['qty']
-        
-        # Calculate current open positions
-        # Assuming existing_positions contains only relevant OPT positions
         current_qty = sum(abs(p.position) for p in existing_positions)
         
-        # Logic: Only open if we are below the target quantity for this tier
         if current_qty >= target_qty:
             return None
 
         qty_to_open = target_qty - current_qty
         otm_pct = tier_info['otm_pct']
         
-        # Calculate Target Strike
-        # Put Strike = Current Price * (1 + otm_pct)
-        # For Puts, otm_pct should be negative (e.g. -0.05 for 5% OTM)
         target_strike_raw = current_price * (1 + otm_pct)
-        
-        # Round strike to nearest integer (or 0.5? strict integer for QQQ is common)
-        # IBKR strikes are usually 0.5 or 1.0 increments. Let's round to nearest 1.
         target_strike = round(target_strike_raw)
         
         return {
@@ -135,29 +117,35 @@ class SignalGenerator:
         expiry_str = position.get('expiry', '')
         today_str = time_now.strftime('%Y%m%d')
 
-        if time_exit_config.get('enabled') and market_close_time and expiry_str == today_str:
-            mins_before = time_exit_config.get('minutes_before_close', 15)
-            
-            # Combine date from time_now with market_close_time
-            close_dt = datetime.combine(time_now.date(), market_close_time)
-            
-            # Ensure timezone awareness matches time_now
-            if time_now.tzinfo:
-                close_dt = close_dt.replace(tzinfo=time_now.tzinfo)
+        # Debug: Check if we are handling a 0DTE option
+        if expiry_str == today_str:
+            if not market_close_time:
+                self.logger.warning(f"0DTE Detected ({expiry_str}) but Market Close Time missing! Cannot execute Time Exit.")
+            elif time_exit_config.get('enabled'):
+                mins_before = time_exit_config.get('minutes_before_close', 15)
                 
-            deadline_dt = close_dt - timedelta(minutes=mins_before)
-            
-            if time_now >= deadline_dt:
-                return {
-                    'action': 'CLOSE',
-                    'reason': 'TIME_EXIT_0DTE',
-                    'context': {
-                        'time_now': str(time_now.time()),
-                        'deadline': str(deadline_dt.time()),
-                        'minutes_before_close': mins_before,
-                        'expiry': expiry_str
+                # Calculate Deadline
+                close_dt = datetime.combine(time_now.date(), market_close_time)
+                if time_now.tzinfo:
+                    close_dt = close_dt.replace(tzinfo=time_now.tzinfo)
+                    
+                deadline_dt = close_dt - timedelta(minutes=mins_before)
+                
+                # Check Time
+                if time_now >= deadline_dt:
+                    return {
+                        'action': 'CLOSE',
+                        'reason': 'TIME_EXIT_0DTE',
+                        'context': {
+                            'time_now': str(time_now.time()),
+                            'deadline': str(deadline_dt.time()),
+                            'minutes_before_close': mins_before,
+                            'expiry': expiry_str
+                        }
                     }
-                }
+                else:
+                    # Log countdown every once in a while (or rely on debug level)
+                    self.logger.debug(f"0DTE Monitor: Now {time_now.time()} < Deadline {deadline_dt.time()}")
 
         # ROLL Logic
         roll_trigger = self.roll_config['trigger_itm_pct']

@@ -59,7 +59,8 @@ async def run_strategy_session():
         async def get_health():
             conn_status = "✅ Connected" if connector.is_connected() else "❌ Disconnected"
             logic_status = "▶️ Running" if context.trading_enabled else "🛑 Stopped"
-            return f"Status: {conn_status}\nLogic: {logic_status}\nTime: {datetime.now().strftime('%H:%M:%S')}"
+            time_ready = "✅ Ready" if market_clock.is_time_data_ready() else "⚠️ Missing"
+            return f"Status: {conn_status}\nLogic: {logic_status}\nMarketTimes: {time_ready}\nTime: {datetime.now().strftime('%H:%M:%S')}"
         
         async def get_positions():
             if not connector.is_connected():
@@ -108,10 +109,8 @@ async def run_strategy_session():
     except Exception as e:
         logger.error(f"Failed to fetch market hours: {e}")
         if bot: await bot.send_message(f"Market Data Error: {e}", level='WARNING')
-        connector.disconnect()
-        await asyncio.sleep(60)
-        return True
-
+        # Don't kill session yet, maybe we can fetch it later
+        
     logger.info("Strategy Session Started.")
     if bot: await bot.send_message("Strategy Session Started.", level='INFO')
 
@@ -120,10 +119,7 @@ async def run_strategy_session():
     
     underlying_symbol = config['symbol']['underlying']
     
-    # State tracking for clean logs
     last_positions_summary = None
-    
-    # Track connection state for alerting
     was_connected = True
 
     try:
@@ -147,6 +143,14 @@ async def run_strategy_session():
 
             was_connected = True
 
+            # 1.1 Recovery: Ensure Market Times are Set
+            if not market_clock.is_time_data_ready():
+                logger.info("Attempting to fetch missing Market Hours...")
+                try:
+                    await market_clock.update_market_hours(connector, feed.underlying_contract)
+                except Exception as e:
+                    logger.error(f"Retry fetching market hours failed: {e}")
+
             # 2. Daily Restart Check
             current_dt = datetime.now()
             if current_dt.date() > last_check_date:
@@ -156,12 +160,6 @@ async def run_strategy_session():
                     connector.disconnect()
                     return True
             
-            # Periodically update market hours
-            current_time = market_clock.get_current_time()
-            if not market_clock.can_manage_positions():
-                # NEW LOGIC: We continue to checking positions, but skip OPTION signals if closed.
-                pass
-
             # Check Logic Switch
             if not context.trading_enabled:
                 await asyncio.sleep(5)
@@ -193,7 +191,6 @@ async def run_strategy_session():
                 last_positions_summary = current_positions_summary
             
             # --- Get Open Orders (Once per loop) ---
-            # Used for duplicate check in both Stock and Option logic
             open_orders = await connector.ib.reqOpenOrdersAsync()
 
             # --- FEATURE: Sell if Exercised (Long Stock) ---
@@ -207,9 +204,7 @@ async def run_strategy_session():
                             is_pending_sell = True
                             break
                     
-                    if is_pending_sell:
-                        # logger.info("Stock Sell Order already pending. Skipping duplicate.")
-                        continue
+                    if is_pending_sell: continue
 
                     msg = f"ASSIGNMENT DETECTED: Holding {pos.position} {underlying_symbol}. Selling..."
                     logger.warning(msg)
@@ -243,13 +238,25 @@ async def run_strategy_session():
             ]
             
             # --- Logic Gate for Option Strategies ---
-            if not market_clock.can_manage_positions():
+            # IMPORTANT: We allow pass-through if we hold a 0DTE option, 
+            # even if market_clock.can_manage_positions() is False (e.g. last 5 mins).
+            
+            is_market_active = market_clock.can_manage_positions()
+            has_0dte = False
+            today_str = market_clock.get_current_time().strftime('%Y%m%d')
+            
+            for pos in underlying_opt_positions:
+                if pos.contract.lastTradeDateOrContractMonth == today_str:
+                    has_0dte = True
+                    break
+            
+            # If market is closed AND we don't have urgent 0DTEs to close, we sleep.
+            if not is_market_active and not has_0dte:
+                # logger.info("Market Closed / Outside Window - Sleeping")
                 await asyncio.sleep(60)
                 continue
 
             # 5. Check Exit/Roll Signals
-            # (Re-using open_orders from above)
-            
             for pos in underlying_opt_positions:
                 contract = pos.contract
                 contract.exchange = 'SMART' 
@@ -316,7 +323,7 @@ async def run_strategy_session():
                     if signal['action'] == 'CLOSE':
                         if not await verify_position(clean_contract.conId, qty): continue
                         
-                        if bot: await bot.send_message(f"Executing CLOSE for {clean_contract.localSymbol} (Delta: {current_delta:.2f})", level='ALERT')
+                        if bot: await bot.send_message(f"Executing CLOSE for {clean_contract.localSymbol}", level='ALERT')
                         
                         trade = await executor.place_order(clean_contract, 'BUY', qty)
                         
@@ -353,8 +360,8 @@ async def run_strategy_session():
                              logger.warning(msg)
                              if bot: await bot.send_message(msg, level='ALERT')
 
-            # 6. Check Entry Signal
-            if market_clock.can_trade_entry():
+            # 6. Check Entry Signal (Only if Market Active)
+            if is_market_active and market_clock.can_trade_entry():
                 entry_signal = strategy.check_entry_signal(underlying_price, vxn_value, underlying_opt_positions)
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':

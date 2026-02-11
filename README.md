@@ -6,19 +6,27 @@ An automated trading bot for implementing a Short Put options strategy on a conf
 
 - **Short Put Strategy**: Automatically sells Put options based on volatility levels (e.g. QQQ/VXN).
 - **Configurable Symbol**: Easily switch underlying asset and volatility index in `config.yaml`.
-- **Assignment Protection**: Automatically detects and sells assigned stock positions (Long Stock) immediately.
+- **Assignment Protection**:
+  - Automatically detects assigned stock positions (Long Stock).
+  - Executes immediate auto-sell logic, supporting **Pre-Market & Post-Market** execution.
 - **Dynamic Sizing**: Adjusts position size (contracts) based on Volatility tiers.
+- **Telegram Integration**:
+  - **Notifications**: Real-time position updates, connection alerts, and daily summaries.
+  - **Alerts**: Urgent notifications for Assignment, Risk Triggers, or Disconnections.
+  - **Remote Control**:
+    - `/health`: Check system & connection status.
+    - `/positions`: View live positions.
+    - `/stop` / `/resume`: Emergency kill-switch for trading logic.
 - **Risk Management**:
-  - **Take Profit**: Closes position at 90% profit (and low residual value).
+  - **Take Profit**: Closes position at 90% profit.
   - **Stop Loss**: Monitors Delta; forces exit if Delta > 0.85 (deep ITM).
-  - **Capital Protection**: Configurable max cash usage.
+  - **Time Exit**: Forces close for 0DTE options 15 mins before market close (robust against disconnects).
 - **Automated Rolling**:
   - Detects ITM positions (Price drops > 1% below Strike).
-  - Searches for optimal Roll candidates up to 30 days out.
-  - Prioritizes Net Credit (no debit rolls).
+  - Searches for optimal Roll candidates up to 30 days out (Net Credit prioritized).
 - **Smart Execution**:
-  - **Market Hours Aware**: Syncs with IBKR liquid hours to handle holidays/early closes.
-  - **Time Windows**: Restricts new entries to specific windows (e.g., 10:00-15:30) while maintaining full-day risk monitoring.
+  - **Passive-to-Aggressive Chasing**: Starts at mid-price and walks towards limit to ensure fills.
+  - **Market Hours Aware**: Syncs with IBKR liquid hours; handles holidays/early closes dynamically.
 
 ## Prerequisites
 
@@ -29,6 +37,7 @@ An automated trading bot for implementing a Short Put options strategy on a conf
    - Check "Enable ActiveX and Socket Clients"
    - Uncheck "Read-Only API"
    - Note the **Socket Port** (Default: 7497 for Paper, 7496 for Live).
+4. **Telegram Bot Token** (Optional but recommended).
 
 ## Installation
 
@@ -50,32 +59,23 @@ Edit `config/config.yaml` to match your trading preferences.
 ### Key Settings
 
 ```yaml
-account:
-  id: "U1234567"       # Your IBKR Account ID
-  max_cash_usage: 0.8  # Max 80% capital deployment
+# Telegram Configuration
+telegram:
+  token: "YOUR_BOT_TOKEN"
+  allowed_users: [12345678]
 
-symbol:
-  underlying: "QQQ"    # Underlying Asset (e.g. SPY, IWM)
-  volatility_index: "VXN" # Corresponding Volatility Index (e.g. VIX, RVX)
-  exchange: "SMART"
-  currency: "USD"
-
+# Strategy Settings
 strategy:
   timezone: "America/New_York"
   schedule:
     entry_window: 
-      start_offset_minutes: 30 # 开盘后 30 分钟开始
-      end_offset_minutes: 30   # 收盘前 30 分钟停止
+      start_offset_minutes: 30 # Start 30 mins after Open
+      end_offset_minutes: 30   # Stop 30 mins before Close
   entry:
-    dte: 4             # Target Days to Expiration
+    dte: 3             # Target Days to Expiration
     tiers:             # Volatility-based sizing
       - { vxn_min: 0, vxn_max: 20.37, qty: 2, otm_pct: 0.00 }
-      - { vxn_min: 20.37, vxn_max: 22.7, qty: 2, otm_pct: -0.01 }
       # ...
-  roll:
-    trigger_itm_pct: 0.01 # Roll if price drops > 1% below strike
-    max_days_out: 30      # Look up to 30 days out for a roll
-    target_credit: 0.0    # Must receive credit (Net Premium >= 0)
 ```
 
 ## Running the Bot
@@ -88,16 +88,19 @@ strategy:
 
 The bot will:
 1. Connect to IBKR.
-2. Fetch market hours for the day.
-3. Enter a loop to monitor Underlying price, Volatility Index, and your positions.
-4. Execute trades automatically based on signals.
+2. Initialize the Telegram Bot (if configured).
+3. Fetch market hours for the day.
+4. Enter a loop to monitor Underlying price, Volatility Index, and your positions.
+5. Execute trades automatically based on signals.
 
 ## Project Structure
 
-- `src/strategy/signal.py`: Core logic for Entry/Exit signals.
-- `src/strategy/roll_finder.py`: Logic to find the best contract to roll into.
-- `src/utils/time_utils.py`: Handles market hours, timezones, and holidays.
-- `src/execution/order_executor.py`: Wrapper for placing orders.
+- `main.py`: Main entry point and supervisor loop.
+- `strategy/signal.py`: Core logic for Entry/Exit signals.
+- `strategy/roll_finder.py`: Logic to find the best contract to roll into.
+- `execution/order_executor.py`: Smart order placement with chasing logic.
+- `utils/telegram_bot.py`: Telegram interaction handler.
+- `utils/time_utils.py`: Market hours and timezone management.
 
 ## Safety & Risk
 
