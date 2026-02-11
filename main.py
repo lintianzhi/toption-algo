@@ -54,6 +54,9 @@ async def run_strategy_session():
     )
     audit_logger = AuditLogger()
     
+    # Declare feed early for closure access in callbacks
+    feed = None
+    
     # --- Define Bot Callbacks ---
     if bot:
         async def get_health():
@@ -65,6 +68,20 @@ async def run_strategy_session():
         async def get_positions():
             if not connector.is_connected():
                 return "❌ IBKR Disconnected"
+            
+            # Fetch Market Data for Header
+            market_info = ""
+            if feed:
+                try:
+                    price = await feed.get_underlying_price()
+                    vxn = await feed.get_vxn()
+                    symbol = config['symbol']['underlying']
+                    vol_idx = config['symbol']['volatility_index']
+                    market_info = f"📉 Market: {symbol}={price:.2f} | {vol_idx}={vxn:.2f}\n"
+                    market_info += "──────────────────────\n"
+                except Exception:
+                    pass
+
             positions = await connector.ib.reqPositionsAsync()
             lines = []
             for p in positions:
@@ -79,7 +96,9 @@ async def run_strategy_session():
                     
                     avg_price = p.avgCost / multiplier
                     lines.append(f"{p.contract.localSymbol}: {p.position} (Avg: {avg_price:.2f})")
-            return "\n".join(lines) if lines else "No open positions."
+            
+            pos_text = "\n".join(lines) if lines else "No open positions."
+            return f"{market_info}{pos_text}"
 
         async def stop_logic():
             context.trading_enabled = False
@@ -190,7 +209,7 @@ async def run_strategy_session():
             # Format explicitly here for consistency with bot
             current_positions_summary_list = []
             for p in positions:
-                if p.contract.symbol == underlying_symbol:
+                if p.contract.symbol == underlying_symbol and p.position != 0:
                     # Correct multiplier logic for options vs stocks
                     multiplier = 1.0
                     if p.contract.secType == 'OPT' and p.contract.multiplier:
