@@ -48,19 +48,28 @@ class RollFinder:
              return None
 
         max_days = self.config['strategy']['roll']['max_days_out']
-        # Modified Logic: Search window is relative to TODAY, not current expiry.
-        # This prevents rolling indefinitely into the future (e.g. if current is already 20 days out, 
-        # we don't want to look 20+30=50 days out, but rather restrict to a "management horizon").
         
         today = datetime.now().date()
-        # Start scanning from tomorrow (can't roll to today usually, or it's 0DTE logic)
-        start_scan_date = today + timedelta(days=1)
+        
+        # Calculate search window
+        # Start: max(tomorrow, current_expiry + 1)
+        # End: today + 30
+        
+        start_date = max(today + timedelta(days=1), current_expiry.date() + timedelta(days=1))
+        end_date = today + timedelta(days=max_days)
+        
+        # Calculate days count for loop
+        days_to_scan = (end_date - start_date).days
+        
+        if days_to_scan <= 0:
+            self.logger.warning(f"Roll window exhausted. Current expiry {current_expiry.date()} is beyond max horizon {end_date}.")
+            return None
         
         candidates = []
         
-        # Scan loop: check each day within the absolute window
-        for i in range(max_days):
-            target_date = start_scan_date + timedelta(days=i)
+        # Scan loop
+        for i in range(days_to_scan + 1): # +1 to include end_date
+            target_date = start_date + timedelta(days=i)
             
             # Optimization: Skip Weekends (Saturday=5, Sunday=6)
             # IBKR will return Error 200 for these anyway, so save the network call and log noise.
