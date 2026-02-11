@@ -159,12 +159,6 @@ async def run_strategy_session():
             # Periodically update market hours
             current_time = market_clock.get_current_time()
             if not market_clock.can_manage_positions():
-                # logger.info(f"Market Closed ({current_time})...") # Reduce log spam
-                # --- CHANGE 1: Still check assignments even if market closed (or pre-market) ---
-                # But we can only TRADE if market is open or Extended Hours enabled.
-                # Standard check:
-                # await asyncio.sleep(60)
-                # continue
                 # NEW LOGIC: We continue to checking positions, but skip OPTION signals if closed.
                 pass
 
@@ -177,7 +171,6 @@ async def run_strategy_session():
             try:
                 underlying_price = await feed.get_underlying_price()
                 vxn_value = await feed.get_vxn() 
-                # logger.info(f"Market Check: {underlying_symbol}={underlying_price}, Vol={vxn_value}")
             except Exception as e:
                 logger.error(f"Data Fetch Error: {e}")
                 await asyncio.sleep(10)
@@ -195,15 +188,29 @@ async def run_strategy_session():
             
             if current_positions_summary != last_positions_summary:
                 logger.info(f"Account Positions: {current_positions_summary}")
-                # --- CHANGE 2: Notify immediately ---
-                if bot: # Removing 'and last_positions_summary is not None' to ensure startup notification
+                if bot: 
                     await bot.send_message(f"Positions Changed:\n{current_positions_summary}", level='INFO')
                 last_positions_summary = current_positions_summary
             
+            # --- Get Open Orders (Once per loop) ---
+            # Used for duplicate check in both Stock and Option logic
+            open_orders = await connector.ib.reqOpenOrdersAsync()
+
             # --- FEATURE: Sell if Exercised (Long Stock) ---
             stock_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'STK']
             for pos in stock_positions:
                 if pos.position > 0:
+                    # Check if we already have a pending sell order for this stock
+                    is_pending_sell = False
+                    for trade in open_orders:
+                        if trade.contract.secType == 'STK' and trade.contract.symbol == underlying_symbol and trade.order.action == 'SELL':
+                            is_pending_sell = True
+                            break
+                    
+                    if is_pending_sell:
+                        # logger.info("Stock Sell Order already pending. Skipping duplicate.")
+                        continue
+
                     msg = f"ASSIGNMENT DETECTED: Holding {pos.position} {underlying_symbol}. Selling..."
                     logger.warning(msg)
                     if bot: await bot.send_message(msg, level='ALERT')
@@ -212,16 +219,7 @@ async def run_strategy_session():
                         from ib_insync import Stock
                         sell_contract = Stock(pos.contract.symbol, 'SMART', pos.contract.currency)
                         
-                        # --- CHANGE 3: Check if we can trade now ---
-                        # If Extended Hours are needed, we must specify outsideRth=True
-                        # For safety, let's try to sell with outsideRth=True for stock assignments
-                        
                         trade = await executor.place_order(sell_contract, 'SELL', abs(pos.position))
-                        # Note: OrderExecutor defaults might not set outsideRth=True. 
-                        # We might need to update place_order or modify order here.
-                        # Assuming place_order returns a trade object, we can modify it before submit? 
-                        # No, place_order submits immediately.
-                        # Let's trust executor for now, but logged warning if market closed.
                         
                         trace_id = str(uuid.uuid4())
                         audit_logger.log_trade(
@@ -244,16 +242,13 @@ async def run_strategy_session():
                 and abs(p.position) > 0
             ]
             
-            # --- CHANGE 4: Logic Gate for Option Strategies ---
-            # If market is closed, skip option signal generation (Roll/Entry/Close)
-            # Stock assignment selling (above) is allowed to attempt (it might queue).
+            # --- Logic Gate for Option Strategies ---
             if not market_clock.can_manage_positions():
-                # logger.info("Market Closed - Skipping Option Logic")
                 await asyncio.sleep(60)
                 continue
 
             # 5. Check Exit/Roll Signals
-            open_orders = await connector.ib.reqOpenOrdersAsync()
+            # (Re-using open_orders from above)
             
             for pos in underlying_opt_positions:
                 contract = pos.contract
