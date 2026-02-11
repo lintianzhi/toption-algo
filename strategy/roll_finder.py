@@ -48,13 +48,17 @@ class RollFinder:
              return None
 
         max_days = self.config['strategy']['roll']['max_days_out']
-        # Start scanning from tomorrow relative to current expiry
-        # (Usually we roll forward, not backward)
-        start_scan_date = current_expiry + timedelta(days=1)
+        # Modified Logic: Search window is relative to TODAY, not current expiry.
+        # This prevents rolling indefinitely into the future (e.g. if current is already 20 days out, 
+        # we don't want to look 20+30=50 days out, but rather restrict to a "management horizon").
+        
+        today = datetime.now().date()
+        # Start scanning from tomorrow (can't roll to today usually, or it's 0DTE logic)
+        start_scan_date = today + timedelta(days=1)
         
         candidates = []
         
-        # Scan loop: check each day for max_days
+        # Scan loop: check each day within the absolute window
         for i in range(max_days):
             target_date = start_scan_date + timedelta(days=i)
             
