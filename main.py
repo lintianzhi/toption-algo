@@ -69,7 +69,16 @@ async def run_strategy_session():
             lines = []
             for p in positions:
                 if p.position != 0:
-                    lines.append(f"{p.contract.localSymbol}: {p.position} (Avg: {p.avgCost/100:.2f})")
+                    # Correct multiplier logic for options vs stocks
+                    multiplier = 1.0
+                    if p.contract.secType == 'OPT' and p.contract.multiplier:
+                        try:
+                            multiplier = float(p.contract.multiplier)
+                        except ValueError:
+                            multiplier = 100.0 # Default for options if parsing fails
+                    
+                    avg_price = p.avgCost / multiplier
+                    lines.append(f"{p.contract.localSymbol}: {p.position} (Avg: {avg_price:.2f})")
             return "\n".join(lines) if lines else "No open positions."
 
         async def stop_logic():
@@ -178,11 +187,22 @@ async def run_strategy_session():
             positions = await connector.ib.reqPositionsAsync()
             
             # Log/Notify positions on change
-            current_positions_summary = sorted([
-                f"{p.contract.localSymbol}:{p.position}" 
-                for p in positions 
-                if p.contract.symbol == underlying_symbol
-            ])
+            # Format explicitly here for consistency with bot
+            current_positions_summary_list = []
+            for p in positions:
+                if p.contract.symbol == underlying_symbol:
+                    # Correct multiplier logic for options vs stocks
+                    multiplier = 1.0
+                    if p.contract.secType == 'OPT' and p.contract.multiplier:
+                        try:
+                            multiplier = float(p.contract.multiplier)
+                        except ValueError:
+                            multiplier = 100.0 # Default fallback
+                    
+                    avg = p.avgCost / multiplier
+                    current_positions_summary_list.append(f"{p.contract.localSymbol}:{p.position}@{avg:.2f}")
+            
+            current_positions_summary = sorted(current_positions_summary_list)
             
             if current_positions_summary != last_positions_summary:
                 logger.info(f"Account Positions: {current_positions_summary}")
@@ -276,8 +296,19 @@ async def run_strategy_session():
                 await asyncio.sleep(0.5)
                 current_delta = opt_ticker.modelGreeks.delta if opt_ticker.modelGreeks else 0.0
                 
+                # Correct Avg Price calculation based on multiplier
+                # For options, multiplier is usually 100
+                multiplier = 1.0
+                if contract.secType == 'OPT' and contract.multiplier:
+                    try:
+                        multiplier = float(contract.multiplier)
+                    except ValueError:
+                        multiplier = 100.0 # Default fallback
+                
+                avg_price = pos.avgCost / multiplier
+
                 pos_data = {
-                    'avgPrice': pos.avgCost / 100,
+                    'avgPrice': avg_price,
                     'marketPrice': opt_ticker.marketPrice(),
                     'strike': contract.strike,
                     'expiry': contract.lastTradeDateOrContractMonth,
