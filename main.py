@@ -28,21 +28,15 @@ class SessionContext:
     def __init__(self):
         self.trading_enabled = True
 
-async def run_strategy_session():
+async def run_strategy_session(bot=None):
     """
     Runs a single session of the strategy.
+    Args:
+        bot: An initialized TelegramBot instance (optional).
     Returns: True if should restart immediately, False if fatal error.
     """
     logger = logging.getLogger('Main')
     config = load_config()
-    
-    # --- Initialize Telegram Bot ---
-    bot = None
-    if config.get('telegram', {}).get('token'):
-        bot = TelegramBot(
-            token=config['telegram']['token'],
-            allowed_users=config['telegram']['allowed_users']
-        )
     
     context = SessionContext()
 
@@ -56,6 +50,7 @@ async def run_strategy_session():
     
     # Declare feed early for closure access in callbacks
     feed = None
+    market_clock = MarketClock(config) # Declare market_clock early too
     
     # --- Define Bot Callbacks ---
     if bot:
@@ -108,13 +103,13 @@ async def run_strategy_session():
             context.trading_enabled = True
             logger.info("Trading Logic RESUMED via Telegram.")
 
+        # Bind callbacks to the long-running bot
         bot.get_health_callback = get_health
         bot.get_positions_callback = get_positions
         bot.stop_logic_callback = stop_logic
         bot.resume_logic_callback = resume_logic
         
-        await bot.initialize()
-        await bot.send_message("🤖 System Online. Initializing...", level='SUCCESS')
+        await bot.send_message("🤖 System Session Starting...", level='INFO')
 
     try:
         await connector.connect()
@@ -128,7 +123,6 @@ async def run_strategy_session():
     executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
     roll_finder = RollFinder(feed, config)
-    market_clock = MarketClock(config)
     
     # Wait for market details on startup
     try:
@@ -140,7 +134,7 @@ async def run_strategy_session():
         # Don't kill session yet, maybe we can fetch it later
         
     logger.info("Strategy Session Started.")
-    if bot: await bot.send_message("Strategy Session Started.", level='INFO')
+    if bot: await bot.send_message("Strategy Session Started.", level='SUCCESS')
 
     # Tracking for Daily Restart
     last_check_date = datetime.now().date()
@@ -174,7 +168,10 @@ async def run_strategy_session():
             # 1.1 Telegram Watchdog
             if bot and not bot.is_running():
                 logger.error("Telegram Bot Polling has stopped! Restarting session to recover.")
-                return True # Restart session
+                # 这里不需要 return True，因为 bot 是独立的
+                # 但如果是 bot 死了，也许我们需要重启 bot，但这在当前架构下比较难，
+                # 除非 main 循环里能检测 bot 状态并重启。
+                # 暂时保持仅仅是 log error，不重启策略 session，因为策略可以没有 bot 运行。
 
             # 1.2 Recovery: Ensure Market Times are Set
             if not market_clock.is_time_data_ready():
@@ -481,30 +478,59 @@ async def run_strategy_session():
         await asyncio.sleep(5)
         return True
     finally:
+        # Don't shutdown bot here. Just clear callbacks if needed, or let next session overwrite them.
+        # Clearing callbacks is good practice to avoid calling dead objects.
         if bot:
-            await bot.shutdown()
+            bot.get_health_callback = None
+            bot.get_positions_callback = None
+            bot.stop_logic_callback = None
+            bot.resume_logic_callback = None
+            await bot.send_message("⚠️ Strategy Session Ended (Reconnecting...)", level='WARNING')
+
 
 async def main():
     logging.basicConfig(level=logging.INFO, 
                         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     logger = logging.getLogger('Supervisor')
     
-    logger.info("Starting Strategy Supervisor...")
-    while True:
+    config = load_config()
+    bot = None
+    
+    # --- Initialize Telegram Bot (Long-Running) ---
+    if config.get('telegram', {}).get('token'):
         try:
-            should_restart = await run_strategy_session()
-            if not should_restart:
-                break
-            
-            logger.info("Session ended. Restarting in 5 seconds...")
-            await asyncio.sleep(5)
-            
-        except KeyboardInterrupt:
-            logger.info("Supervisor stopped by user.")
-            break
+            bot = TelegramBot(
+                token=config['telegram']['token'],
+                allowed_users=config['telegram']['allowed_users']
+            )
+            await bot.initialize()
+            logger.info("Telegram Bot initialized successfully.")
         except Exception as e:
-            logger.critical(f"Supervisor crashed: {e}")
-            await asyncio.sleep(60)
+            logger.error(f"Failed to initialize Telegram Bot: {e}")
+            bot = None # Continue without bot if failed
+
+    logger.info("Starting Strategy Supervisor...")
+    
+    try:
+        while True:
+            try:
+                # Pass the long-running bot instance to the session
+                should_restart = await run_strategy_session(bot)
+                if not should_restart:
+                    break
+                
+                logger.info("Session ended. Restarting in 5 seconds...")
+                await asyncio.sleep(5)
+                
+            except Exception as e:
+                logger.critical(f"Supervisor loop crashed: {e}")
+                if bot: await bot.send_message(f"🔥 SUPERVISOR CRASH: {e}", level='ALERT')
+                await asyncio.sleep(60)
+    except KeyboardInterrupt:
+        logger.info("Supervisor stopped by user.")
+    finally:
+        if bot:
+            await bot.shutdown()
 
 if __name__ == "__main__":
     asyncio.run(main())
