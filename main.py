@@ -477,19 +477,36 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                             logger.info(msg)
                             if bot: await bot.send_message(msg, level='INFO')
                             
+                            # Pre-flight Check (Fresh Positions + Open Orders)
+                            fresh_positions = await connector.ib.reqPositionsAsync()
+                            fresh_opt_pos = [p for p in fresh_positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
+                            fresh_qty = sum(abs(p.position) for p in fresh_opt_pos)
+                            
+                            open_orders_req = await connector.ib.reqOpenOrdersAsync()
+                            pending_qty = 0
+                            for o in open_orders_req:
+                                if o.contract.symbol == underlying_symbol and o.contract.secType == 'OPT' and o.order.action == 'SELL':
+                                    pending_qty += (o.order.totalQuantity - o.order.filledQuantity)
+
+                            total_exposure = fresh_qty + pending_qty
+                            
+                            if total_exposure + rule['add_qty'] > rule['max_pos']:
+                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {rule['add_qty']} > {rule['max_pos']})")
+                                continue
+
                             # Execute
                             trace_id = str(uuid.uuid4())
                             trade = await executor.place_order(best_contract, 'SELL', qty)
                             
                             if trade:
+                                # Mark as triggered IMMEDIATELY
+                                dip_state['triggered'].add(idx)
+                                
                                 audit_logger.log_trade(
                                     'OPEN_DIP', best_contract.localSymbol, qty, trade.order.lmtPrice,
                                     dip_signal['reason'], dip_signal.get('context'), trace_id=trace_id
                                 )
                                 audit_logger.log_execution(trace_id, trade)
-                                
-                                # Mark as triggered
-                                dip_state['triggered'].add(idx)
                             else:
                                 if bot: await bot.send_message(f"Dip Sell Order Failed for {best_contract.localSymbol}", level='ALERT')
 
