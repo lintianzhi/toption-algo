@@ -45,7 +45,7 @@ strategy:
       min_profit_pct: 0.90 # 收益率 >= 90%
       max_price: 0.30      # 且 价格 < 0.3
     stop_loss:
-      enabled: true
+      enabled: false
       max_delta: 0.85      # 绝对 Delta > 0.85
     time_exit:
       enabled: true

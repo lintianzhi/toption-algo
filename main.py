@@ -28,12 +28,13 @@ class SessionContext:
     def __init__(self):
         self.trading_enabled = True
 
-async def run_strategy_session(bot=None):
+async def run_strategy_session(bot=None, suppress_alert=False):
     """
     Runs a single session of the strategy.
     Args:
         bot: An initialized TelegramBot instance (optional).
-    Returns: True if should restart immediately, False if fatal error.
+        suppress_alert: If True, suppresses startup connection alerts.
+    Returns: Status (True/False/String) indicating restart behavior.
     """
     logger = logging.getLogger('Main')
     config = load_config()
@@ -115,9 +116,9 @@ async def run_strategy_session(bot=None):
         await connector.connect()
     except Exception as e:
         logger.error(f"Initial connection failed: {e}")
-        if bot: await bot.send_message(f"Startup Connection Failed: {e}", level='ALERT')
+        if bot and not suppress_alert: await bot.send_message(f"Startup Connection Failed: {e}", level='ALERT')
         await asyncio.sleep(60)
-        return True # Restart
+        return 'CONNECT_FAIL' # Restart
 
     feed = DataFeed(connector, config)
     executor = OrderExecutor(connector, config)
@@ -511,12 +512,20 @@ async def main():
 
     logger.info("Starting Strategy Supervisor...")
     
+    connection_alert_sent = False
     try:
         while True:
             try:
                 # Pass the long-running bot instance to the session
-                should_restart = await run_strategy_session(bot)
-                if not should_restart:
+                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent)
+                
+                if status == 'CONNECT_FAIL':
+                    connection_alert_sent = True
+                    continue # Retry immediately (already slept inside)
+                else:
+                    connection_alert_sent = False
+
+                if not status:
                     break
                 
                 logger.info("Session ended. Restarting in 5 seconds...")
