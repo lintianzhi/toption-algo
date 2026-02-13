@@ -24,6 +24,35 @@ class SignalGenerator:
         self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
         return self.tiers[0]
 
+    def get_dip_sell_signal(self, current_price, vxn_value, rule):
+        """
+        Generates signal for Dip Sell Put rule.
+        Uses rule-specific OTM percentage and DTE.
+        """
+        # Calculate Strike: Current Price * (1 + otm_pct)
+        otm_pct = rule.get('otm_pct', -0.05) 
+        target_strike = round(current_price * (1 + otm_pct))
+        
+        # Get DTE: Use rule's DTE or fallback to global entry DTE
+        rule_dte = rule.get('dte')
+        if rule_dte is None:
+            rule_dte = self.config['strategy']['entry']['dte']
+        
+        return {
+            'action': 'OPEN',
+            'qty': rule['add_qty'],
+            'strike': target_strike,
+            'dte': rule_dte,
+            'reason': f"DIP SELL: Drop {rule['drop_pct']}% (Target {otm_pct*100:.1f}% OTM, {rule_dte} DTE)",
+            'context': {
+                'drop_pct': rule['drop_pct'],
+                'add_qty': rule['add_qty'],
+                'target_strike': target_strike,
+                'otm_pct': otm_pct,
+                'dte': rule_dte
+            }
+        }
+
     def check_entry_signal(self, current_price, vxn_value, existing_positions):
         """
         Checks if we should open a NEW position.

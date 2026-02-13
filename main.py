@@ -28,12 +28,13 @@ class SessionContext:
     def __init__(self):
         self.trading_enabled = True
 
-async def run_strategy_session(bot=None, suppress_alert=False):
+async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
     """
     Runs a single session of the strategy.
     Args:
         bot: An initialized TelegramBot instance (optional).
         suppress_alert: If True, suppresses startup connection alerts.
+        dip_state: Dict tracking daily trigger state {'date': date, 'triggered': set()}.
     Returns: Status (True/False/String) indicating restart behavior.
     """
     logger = logging.getLogger('Main')
@@ -380,6 +381,14 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                         
                         trade = await executor.place_order(clean_contract, 'BUY', qty)
                         
+                        if trade:
+                            exec_price = trade.orderStatus.avgFillPrice if trade.orderStatus.avgFillPrice > 0 else pos_data['marketPrice']
+                            pnl = (avg_price - exec_price) * qty * multiplier
+                            price_src = "Exec" if trade.orderStatus.avgFillPrice > 0 else "Mkt"
+                            msg_pnl = f"📊 Close Report: Cost {avg_price:.2f} | {price_src} {exec_price:.2f} | PnL {pnl:+.2f}"
+                            logger.info(msg_pnl)
+                            if bot: await bot.send_message(msg_pnl, level='INFO')
+
                         audit_logger.log_trade(
                             'CLOSE', clean_contract.localSymbol, qty, trade.order.lmtPrice if trade else 0,
                             signal['reason'], signal.get('context'), trace_id=trace_id
@@ -399,6 +408,13 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                             
                             trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty, net_credit_target=0.0)
                             
+                            if trade_roll:
+                                old_exit_price = pos_data['marketPrice']
+                                pnl = (avg_price - old_exit_price) * qty * multiplier
+                                msg_pnl = f"📊 Roll Report (Old): Cost {avg_price:.2f} | Mkt {old_exit_price:.2f} | PnL {pnl:+.2f}"
+                                logger.info(msg_pnl)
+                                if bot: await bot.send_message(msg_pnl, level='INFO')
+
                             audit_logger.log_trade(
                                 'ROLL_COMBO', f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", qty, 
                                 trade_roll.order.lmtPrice if trade_roll else 0, signal['reason'], signal.get('context'), trace_id=trace_id
@@ -426,7 +442,58 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                              if trade: 
                                  audit_logger.log_execution(trace_id, trade)
 
-            # 6. Check Entry Signal (Only if Market Active)
+            # 6. Check DIP SELL PUT Signal
+            dip_config = config['strategy'].get('dip_sell_put', {})
+            if dip_config.get('enabled') and is_market_active and dip_state is not None:
+                current_sp_qty = sum(abs(p.position) for p in underlying_opt_positions)
+                
+                # Get Drop %
+                drop_pct = await feed.get_underlying_daily_drop_pct()
+                
+                for idx, rule in enumerate(dip_config.get('rules', [])):
+                    if idx in dip_state['triggered']:
+                        continue
+                        
+                    if drop_pct >= rule['drop_pct']:
+                        if current_sp_qty + rule['add_qty'] <= rule['max_pos']:
+                            # Trigger!
+                            dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule)
+                            
+                            logger.info(f"DIP SELL Triggered: {dip_signal}")
+                            
+                            target_dte = dip_signal['dte']
+                            target_strike = dip_signal['strike']
+                            qty = dip_signal['qty']
+                            
+                            chain = await feed.get_option_chain(target_dte)
+                            puts = [c for c in chain if c.right == 'P']
+                            if not puts:
+                                logger.warning(f"No puts found for Dip Sell DTE={target_dte}")
+                                continue
+
+                            best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
+                            
+                            msg = f"📉 DIP SELL: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike}, DTE {target_dte}, Drop {drop_pct:.2f}%)"
+                            logger.info(msg)
+                            if bot: await bot.send_message(msg, level='INFO')
+                            
+                            # Execute
+                            trace_id = str(uuid.uuid4())
+                            trade = await executor.place_order(best_contract, 'SELL', qty)
+                            
+                            if trade:
+                                audit_logger.log_trade(
+                                    'OPEN_DIP', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                                    dip_signal['reason'], dip_signal.get('context'), trace_id=trace_id
+                                )
+                                audit_logger.log_execution(trace_id, trade)
+                                
+                                # Mark as triggered
+                                dip_state['triggered'].add(idx)
+                            else:
+                                if bot: await bot.send_message(f"Dip Sell Order Failed for {best_contract.localSymbol}", level='ALERT')
+
+            # 7. Check Entry Signal (Only if Market Active)
             if is_market_active and market_clock.can_trade_entry():
                 entry_signal = strategy.check_entry_signal(underlying_price, vxn_value, underlying_opt_positions)
                 
@@ -512,12 +579,18 @@ async def main():
 
     logger.info("Starting Strategy Supervisor...")
     
+    dip_state = {'date': datetime.now().date(), 'triggered': set()}
     connection_alert_sent = False
     try:
         while True:
+            # Daily Reset Logic for State
+            if datetime.now().date() > dip_state['date']:
+                 logger.info("New Day: Resetting Dip Buy State.")
+                 dip_state = {'date': datetime.now().date(), 'triggered': set()}
+
             try:
-                # Pass the long-running bot instance to the session
-                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent)
+                # Pass the long-running bot instance and state to the session
+                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent, dip_state=dip_state)
                 
                 if status == 'CONNECT_FAIL':
                     connection_alert_sent = True

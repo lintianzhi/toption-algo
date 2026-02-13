@@ -41,6 +41,27 @@ class DataFeed:
         """Get current value of Volatility Index."""
         return await self.get_market_price(self.vol_contract)
 
+    async def get_underlying_daily_drop_pct(self):
+        """Calculates percentage drop from previous close. Positive value means DROP (e.g. 1.5 = -1.5%)."""
+        self.ib.qualifyContracts(self.underlying_contract)
+        ticker = self.ib.reqMktData(self.underlying_contract, '', False, False)
+        
+        # Wait for price and close
+        start_time = datetime.now()
+        while ticker.marketPrice() != ticker.marketPrice() or not ticker.close: 
+             if (datetime.now() - start_time).seconds > 5:
+                 return 0.0 # Timeout or Data Unavailable
+             await asyncio.sleep(0.1)
+             
+        current = ticker.marketPrice()
+        prev_close = ticker.close
+        
+        if not prev_close or prev_close == 0:
+            return 0.0
+            
+        change = (current - prev_close) / prev_close
+        return -change * 100.0
+
     async def get_option_chain(self, dte_target=4):
         """
         Get option chain for a specific expiration date.
