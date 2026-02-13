@@ -92,36 +92,9 @@ class OrderExecutor:
         order = LimitOrder(action, quantity, current_price)
         trade = self.ib.placeOrder(contract, order)
         
-        # 3. Chasing Logic (Simplified for stability)
-        # Instead of blocking the main loop for the entire chase duration,
-        # we do a few quick checks. If not filled, we leave it (or update it once).
-        # A robust system would use a separate OrderManager task.
-        # For now, we do a short chase (e.g. 2 attempts) to not block Main Loop.
-        
-        for i in range(2): 
-            await asyncio.sleep(self.wait_time)
-            
-            if trade.isDone():
-                self.logger.info(f"Order Filled @ {trade.orderStatus.avgFillPrice}")
-                return trade
-            
-            # Adjust Price
-            new_price = round(current_price + price_adjustment, 2)
-            
-            # Boundary Check
-            if (action == 'SELL' and new_price < end_price) or \
-               (action == 'BUY' and new_price > end_price):
-                new_price = end_price
-            
-            if new_price != current_price:
-                self.logger.info(f"Adjusting Price: {current_price} -> {new_price}")
-                order.lmtPrice = new_price
-                self.ib.placeOrder(contract, order)
-                current_price = new_price
-            else:
-                break # Reached limit
-
-        return trade
+        # 3. Chasing Logic
+        adjustment = -step if action == 'SELL' else step
+        return await self._smart_chase(trade, contract, current_price, end_price, adjustment)
 
     async def execute_roll(self, close_contract, open_contract, quantity, net_credit_target=0.0):
         """
@@ -166,25 +139,45 @@ class OrderExecutor:
         order = LimitOrder('BUY', quantity, current_price)
         trade = self.ib.placeOrder(contract, order)
         
-        # Short Chase (2 attempts)
-        for i in range(2):
+        return await self._smart_chase(trade, contract, current_price, end_price, step)
+
+    async def _smart_chase(self, trade, contract, current_price, end_price, price_adjustment):
+        """
+        Shared logic to monitor order and adjust price stepwise.
+        """
+        order = trade.order
+        # Use max_attempts from config (default 10) instead of hardcoded 2
+        attempts = self.max_attempts 
+        
+        for i in range(attempts): 
             await asyncio.sleep(self.wait_time)
             
             if trade.isDone():
-                self.logger.info(f"Roll Filled @ {trade.orderStatus.avgFillPrice}")
+                self.logger.info(f"Order Filled @ {trade.orderStatus.avgFillPrice}")
                 return trade
-                
+            
             # Adjust Price
-            new_price = round(current_price + step, 2)
-            if new_price > end_price: 
-                new_price = end_price
-                
+            new_price = round(current_price + price_adjustment, 2)
+            
+            # Boundary Check
+            # If adjustment is negative (SELL), we don't want to go BELOW end_price
+            # If adjustment is positive (BUY/ROLL), we don't want to go ABOVE end_price
+            if price_adjustment < 0:
+                if new_price < end_price: new_price = end_price
+            else:
+                if new_price > end_price: new_price = end_price
+            
             if new_price != current_price:
-                self.logger.info(f"Adjusting Roll Price: {current_price} -> {new_price}")
+                self.logger.info(f"Adjusting Price: {current_price} -> {new_price}")
                 order.lmtPrice = new_price
                 self.ib.placeOrder(contract, order)
                 current_price = new_price
             else:
-                break
+                # Reached limit, but keep waiting? 
+                # Or if we want to ensure fill, maybe we should just wait at limit?
+                # Current logic breaks loop if price doesn't change (reached limit)
+                # But we might want to wait a bit more at the limit price.
+                # For now, let's stick to original behavior: break if limit reached.
+                break 
 
         return trade
