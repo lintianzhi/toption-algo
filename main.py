@@ -117,7 +117,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
         await connector.connect()
     except Exception as e:
         logger.error(f"Initial connection failed: {e}")
-        if bot and not suppress_alert: await bot.send_message(f"Startup Connection Failed: {e}", level='ALERT')
+        # Only send alert if we haven't sent one for this connection sequence
+        if bot and not suppress_alert: 
+            await bot.send_message(f"Startup Connection Failed: {e}", level='ALERT')
         await asyncio.sleep(60)
         return 'CONNECT_FAIL' # Restart
 
