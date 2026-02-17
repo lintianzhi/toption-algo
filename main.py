@@ -123,6 +123,29 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
         await asyncio.sleep(60)
         return 'CONNECT_FAIL' # Restart
 
+    # --- Startup: Cancel Existing Orders for Configured Symbol ---
+    try:
+        logger.info("Checking for existing orders to cancel...")
+        existing_orders = await connector.ib.reqOpenOrdersAsync()
+        target_symbol = config['symbol']['underlying']
+        
+        cancelled_count = 0
+        for trade in existing_orders:
+            if trade.contract.symbol == target_symbol:
+                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity}")
+                connector.ib.cancelOrder(trade.order)
+                cancelled_count += 1
+        
+        if cancelled_count > 0:
+            msg = f"Startup: Cancelled {cancelled_count} existing orders for {target_symbol}."
+            logger.info(msg)
+            if bot: await bot.send_message(msg, level='INFO')
+            # Wait a bit for cancellations to propagate
+            await asyncio.sleep(2)
+            
+    except Exception as e:
+        logger.error(f"Failed to cancel existing orders on startup: {e}")
+
     feed = DataFeed(connector, config)
     executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
