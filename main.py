@@ -126,13 +126,19 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
     # --- Startup: Cancel Existing Orders for Configured Symbol ---
     try:
         logger.info("Checking for existing orders to cancel...")
-        existing_orders = await connector.ib.reqOpenOrdersAsync()
+        # Use reqAllOpenOrdersAsync to ensure we see orders from previous sessions/clientIds
+        existing_orders = await connector.ib.reqAllOpenOrdersAsync()
         target_symbol = config['symbol']['underlying']
         
         cancelled_count = 0
         for trade in existing_orders:
+            # Check symbol for both STK and OPT
+            is_target = False
             if trade.contract.symbol == target_symbol:
-                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity}")
+                is_target = True
+            
+            if is_target:
+                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity} (ClientId: {trade.order.clientId})")
                 connector.ib.cancelOrder(trade.order)
                 cancelled_count += 1
         
