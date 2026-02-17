@@ -138,7 +138,20 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 is_target = True
             
             if is_target:
-                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity} (ClientId: {trade.order.clientId})")
+                # If the order was placed by another client, we may need to bind it to this client or just cancel it carefully.
+                # ib_insync 'cancelOrder' usually works if the order object is valid.
+                # However, manual or other-client orders might have 0 as orderId in some contexts if not fully bound, 
+                # but reqAllOpenOrders should populate it.
+                # Error 10147 with OrderId 0 suggests we are sending a cancel for an order without a valid ID.
+                
+                if trade.order.orderId == 0:
+                    # If orderId is 0, we can't cancel it easily via API unless we bind it. 
+                    # But usually reqAllOpenOrders provides valid IDs.
+                    # If it's a manual order, it has a permId.
+                    logger.warning(f"Skipping cancel for {trade.contract.localSymbol} (OrderId 0). Manual intervention required.")
+                    continue
+
+                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity} (ClientId: {trade.order.clientId}, OrderId: {trade.order.orderId})")
                 connector.ib.cancelOrder(trade.order)
                 cancelled_count += 1
         
