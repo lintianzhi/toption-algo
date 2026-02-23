@@ -556,6 +556,25 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
             # 7. Check Entry Signal (Only if Market Active)
             if is_market_active and market_clock.can_trade_entry():
+                # Check for pending entry orders first to avoid duplicates
+                # We specifically check for open SELL orders on Puts
+                open_orders_req = await connector.ib.reqOpenOrdersAsync()
+                pending_entry_qty = 0
+                for o in open_orders_req:
+                    if (o.contract.symbol == underlying_symbol and 
+                        o.contract.secType == 'OPT' and 
+                        o.contract.right == 'P' and
+                        o.order.action == 'SELL'): 
+                        # Check remaining quantity
+                        remaining = o.order.totalQuantity - o.order.filledQuantity
+                        if remaining > 0:
+                            pending_entry_qty += remaining
+                
+                if pending_entry_qty > 0:
+                    logger.info(f"Skipping Entry Check: Found {pending_entry_qty} pending SELL orders (potential entry duplicates).")
+                    await asyncio.sleep(60)
+                    continue
+
                 entry_signal = strategy.check_entry_signal(underlying_price, vxn_value, underlying_opt_positions)
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
