@@ -123,7 +123,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
         bot.stop_logic_callback = stop_logic
         bot.resume_logic_callback = resume_logic
         
-        await bot.send_message("🤖 System Session Starting...", level='INFO')
+        # await bot.send_message("🤖 System Session Starting...", level='INFO')
 
     try:
         await connector.connect()
