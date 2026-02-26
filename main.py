@@ -2,7 +2,7 @@ import asyncio
 import logging
 import yaml
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import uuid
 
@@ -59,8 +59,20 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
         async def get_health():
             conn_status = "✅ Connected" if connector.is_connected() else "❌ Disconnected"
             logic_status = "▶️ Running" if context.trading_enabled else "🛑 Stopped"
-            time_ready = "✅ Ready" if market_clock.is_time_data_ready() else "⚠️ Missing"
-            return f"Status: {conn_status}\nLogic: {logic_status}\nMarketTimes: {time_ready}\nTime: {datetime.now().strftime('%H:%M:%S')}"
+            
+            # Expanded Market Time Info
+            mt_status = "✅ Ready" if market_clock.is_time_data_ready() else "⚠️ Missing"
+            if market_clock.is_time_data_ready():
+                open_str = market_clock.market_open_time.strftime('%Y-%m-%d %H:%M:%S')
+                close_str = market_clock.market_close_time.strftime('%Y-%m-%d %H:%M:%S')
+                mt_details = f"\nOpen: {open_str}\nClose: {close_str}"
+            else:
+                mt_details = ""
+
+            return (f"Status: {conn_status}\n"
+                    f"Logic: {logic_status}\n"
+                    f"MarketTimes: {mt_status}{mt_details}\n"
+                    f"SysTime: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         
         async def get_positions():
             if not connector.is_connected():
@@ -183,7 +195,19 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
     if bot: await bot.send_message("Strategy Session Started.", level='SUCCESS')
 
     # Tracking for Daily Restart
-    last_check_date = datetime.now().date()
+    # We want to restart every day between 8:00 and 9:00 AM.
+    # If we start BEFORE 8:00 AM today, we want to restart TODAY at 8:00 AM.
+    # If we start AFTER 8:00 AM today, we want to restart TOMORROW at 8:00 AM.
+    
+    current_startup_dt = datetime.now()
+    target_restart_date = current_startup_dt.date()
+    
+    # If we are already past 8 AM, the next restart is tomorrow.
+    if current_startup_dt.hour >= 8:
+        target_restart_date = target_restart_date + timedelta(days=1)
+        
+    logger.info(f"Session Start: {current_startup_dt}. Next Scheduled Restart: {target_restart_date} @ 08:00-09:00")
+
     
     underlying_symbol = config['symbol']['underlying']
     
@@ -229,12 +253,14 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
             # 2. Daily Restart Check
             current_dt = datetime.now()
-            if current_dt.date() > last_check_date:
-                if current_dt.hour >= 8 and current_dt.hour < 9: 
-                    logger.info("Daily Scheduled Restart.")
-                    if bot: await bot.send_message("Daily Scheduled Restart.", level='INFO')
-                    connector.disconnect()
-                    return True
+            
+            # Restart if we've reached the target date AND it's >= 8:00 AM
+            if current_dt.date() >= target_restart_date and current_dt.hour >= 8:
+                logger.info(f"Daily Scheduled Restart (Target: {target_restart_date}, Current: {current_dt}).")
+                if bot: await bot.send_message(f"Daily Scheduled Restart ({current_dt}).", level='INFO')
+                connector.disconnect()
+                return True
+
             
             # Check Logic Switch
             if not context.trading_enabled:
