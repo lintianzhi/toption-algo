@@ -46,6 +46,10 @@ class OrderExecutor:
              self.logger.info(f"Auto-Sell Stock {contract.symbol}: Placing Limit Sell @ {limit_price} (OutsideRth=True)")
              
              order = LimitOrder(action, quantity, limit_price)
+             account_id = self.config.get('account', {}).get('id', '')
+             if account_id:
+                 order.account = account_id
+
              order.outsideRth = True  # ENABLE PRE/POST MARKET
              order.tif = 'GTC'        # Good Till Cancelled (persist if not filled)
              
@@ -90,6 +94,11 @@ class OrderExecutor:
         # 2. Place Initial Order
         current_price = start_price
         order = LimitOrder(action, quantity, current_price)
+        order.tif = 'DAY'
+        account_id = self.config.get('account', {}).get('id', '')
+        if account_id:
+            order.account = account_id
+
         trade = self.ib.placeOrder(contract, order)
         
         # 3. Chasing Logic
@@ -137,6 +146,11 @@ class OrderExecutor:
         
         current_price = start_price
         order = LimitOrder('BUY', quantity, current_price)
+        order.tif = 'DAY'
+        account_id = self.config.get('account', {}).get('id', '')
+        if account_id:
+            order.account = account_id
+
         trade = self.ib.placeOrder(contract, order)
         
         return await self._smart_chase(trade, contract, current_price, end_price, step)
