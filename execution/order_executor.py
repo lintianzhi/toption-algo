@@ -130,19 +130,41 @@ class OrderExecutor:
         
         contract.comboLegs = [leg1, leg2]
 
+        self.ib.qualifyContracts(contract)
+
+        # 1. Fetch Market Data for the combo contract to determine a realistic starting price
+        ticker = self.ib.reqMktData(contract, '', False, False)
+        for _ in range(20):
+            if (ticker.bid and ticker.ask) and (ticker.ask > ticker.bid):
+                break
+            await asyncio.sleep(0.1)
+
         # Pricing Logic
-        # Min Credit (Floor): net_credit_target (usually 0.0) -> Price 0.0
-        # Start Credit: Min Credit + 0.15 (Optimistic) -> Price -0.15
+        if ticker.bid and ticker.ask and ticker.ask > ticker.bid:
+            mid_price = round((ticker.bid + ticker.ask) / 2.0, 2)
+            spread = ticker.ask - ticker.bid
+            # Start slightly better than mid price (lower price for BUY order)
+            start_price = round(mid_price - (spread * 0.2), 2)
+            
+            # The worst price we are willing to accept (Floor)
+            max_willing_to_pay = -1 * abs(net_credit_target)
+            # Chase up to the Ask, but no worse than our target
+            end_price = round(min(ticker.ask, max_willing_to_pay), 2)
+            
+            step = max(0.01, round(spread * 0.1, 2))
+        else:
+            self.logger.warning("Could not get valid bid/ask for Combo. Using fallback pricing.")
+            # Min Credit (Floor): net_credit_target (usually 0.0) -> Price 0.0
+            # Start Credit: Min Credit + 0.15 (Optimistic) -> Price -0.15
+            start_credit = net_credit_target + 0.15 
+            start_price = -1 * abs(start_credit) # e.g. -0.15
+            end_price = -1 * abs(net_credit_target) # e.g. 0.00
+            step = 0.05
+            
+        if start_price > end_price:
+            start_price = end_price
         
-        start_credit = net_credit_target + 0.15 
-        
-        start_price = -1 * abs(start_credit) # e.g. -0.15
-        end_price = -1 * abs(net_credit_target) # e.g. 0.00
-        
-        # To go from -0.15 (Better) to 0.00 (Worse), we INCREASE the price
-        step = 0.05
-        
-        self.logger.info(f"SmartRoll: Start Price {start_price} -> End {end_price}")
+        self.logger.info(f"SmartRoll: Start Price {start_price} -> End {end_price} (Step {step})")
         
         current_price = start_price
         order = LimitOrder('BUY', quantity, current_price)
