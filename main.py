@@ -372,6 +372,11 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             # IMPORTANT: We allow pass-through if we hold a 0DTE option, 
             # even if market_clock.can_manage_positions() is False (e.g. last 5 mins).
             
+            # If the market is literally closed, we can never trade options. Sleep.
+            if not market_clock.is_market_open():
+                await asyncio.sleep(60)
+                continue
+
             is_market_active = market_clock.can_manage_positions()
             has_0dte = False
             today_str = market_clock.get_current_time().strftime('%Y%m%d')
@@ -381,9 +386,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     has_0dte = True
                     break
             
-            # If market is closed AND we don't have urgent 0DTEs to close, we sleep.
+            # If market is open but outside the manage window, AND we don't have urgent 0DTEs, we sleep.
             if not is_market_active and not has_0dte:
-                # logger.info("Market Closed / Outside Window - Sleeping")
+                # logger.info("Market Outside Management Window - Sleeping")
                 await asyncio.sleep(60)
                 continue
 
