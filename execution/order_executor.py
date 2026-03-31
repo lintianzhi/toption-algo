@@ -134,13 +134,14 @@ class OrderExecutor:
 
         # 1. Fetch Market Data for the combo contract to determine a realistic starting price
         ticker = self.ib.reqMktData(contract, '', False, False)
-        for _ in range(20):
-            if (ticker.bid and ticker.ask) and (ticker.ask > ticker.bid):
-                break
+        for _ in range(50):
+            if ticker.bid == ticker.bid and ticker.ask == ticker.ask: # check not nan
+                if ticker.ask > ticker.bid:
+                    break
             await asyncio.sleep(0.1)
 
         # Pricing Logic
-        if ticker.bid and ticker.ask and ticker.ask > ticker.bid:
+        if ticker.bid == ticker.bid and ticker.ask == ticker.ask and ticker.ask > ticker.bid:
             mid_price = round((ticker.bid + ticker.ask) / 2.0, 2)
             spread = ticker.ask - ticker.bid
             # Start slightly better than mid price (lower price for BUY order)
@@ -153,13 +154,30 @@ class OrderExecutor:
             
             step = max(0.01, round(spread * 0.1, 2))
         else:
-            self.logger.warning("Could not get valid bid/ask for Combo. Using fallback pricing.")
-            # Min Credit (Floor): net_credit_target (usually 0.0) -> Price 0.0
-            # Start Credit: Min Credit + 0.15 (Optimistic) -> Price -0.15
-            start_credit = net_credit_target + 0.15 
-            start_price = -1 * abs(start_credit) # e.g. -0.15
-            end_price = -1 * abs(net_credit_target) # e.g. 0.00
-            step = 0.05
+            self.logger.warning("Could not get valid bid/ask for Combo. Attempting synthetic pricing.")
+            ticker1 = self.ib.reqMktData(close_contract, '', False, False)
+            ticker2 = self.ib.reqMktData(open_contract, '', False, False)
+            for _ in range(20):
+                if ticker1.ask == ticker1.ask and ticker2.bid == ticker2.bid and ticker1.bid == ticker1.bid and ticker2.ask == ticker2.ask:
+                    break
+                await asyncio.sleep(0.1)
+
+            if ticker1.ask == ticker1.ask and ticker2.bid == ticker2.bid and ticker1.bid == ticker1.bid and ticker2.ask == ticker2.ask and (ticker1.ask - ticker2.bid) > (ticker1.bid - ticker2.ask):
+                synthetic_ask = ticker1.ask - ticker2.bid
+                synthetic_bid = ticker1.bid - ticker2.ask
+                mid_price = round((synthetic_bid + synthetic_ask) / 2.0, 2)
+                spread = synthetic_ask - synthetic_bid
+                start_price = round(mid_price - (spread * 0.2), 2)
+                max_willing_to_pay = -1 * abs(net_credit_target)
+                end_price = round(min(synthetic_ask, max_willing_to_pay), 2)
+                step = max(0.01, round(spread * 0.1, 2))
+                self.logger.info(f"Synthetic pricing success: Ask={synthetic_ask}, Bid={synthetic_bid}")
+            else:
+                self.logger.error("Could not price synthetically. Using static fallback.")
+                start_credit = net_credit_target + 0.15 
+                start_price = -1 * abs(start_credit) # e.g. -0.15
+                end_price = -1 * abs(net_credit_target) # e.g. 0.00
+                step = 0.05
             
         if start_price > end_price:
             start_price = end_price
