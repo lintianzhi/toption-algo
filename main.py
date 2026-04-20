@@ -62,17 +62,35 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             
             # Expanded Market Time Info
             mt_status = "✅ Ready" if market_clock.is_time_data_ready() else "⚠️ Missing"
+            mt_details = ""
             if market_clock.is_time_data_ready():
-                open_str = market_clock.market_open_time.strftime('%Y-%m-%d %H:%M:%S')
-                close_str = market_clock.market_close_time.strftime('%Y-%m-%d %H:%M:%S')
+                # Fix 1900-01-01: Combine with current date for display
+                # Note: This is just for display and assumes the current date matches the market session date.
+                now_date = datetime.now().date()
+                open_dt = datetime.combine(now_date, market_clock.market_open_time)
+                close_dt = datetime.combine(now_date, market_clock.market_close_time)
+                
+                open_str = open_dt.strftime('%Y-%m-%d %H:%M:%S')
+                close_str = close_dt.strftime('%Y-%m-%d %H:%M:%S')
                 mt_details = f"\nOpen: {open_str}\nClose: {close_str}"
-            else:
-                mt_details = ""
+
+            # Timezone & Consistency Check
+            sys_now = datetime.now().astimezone()
+            market_now = market_clock.get_current_time()
+            
+            # Check if offsets match (ignore minor differences like seconds, focus on minutes/hours)
+            sys_offset = sys_now.utcoffset() or timedelta(0)
+            mkt_offset = market_now.utcoffset() or timedelta(0)
+            
+            tz_msg = ""
+            if sys_offset != mkt_offset:
+                tz_msg = f"\n⚠️ TZ Mismatch: Local {sys_now.strftime('%Z')} ({sys_offset}) != Market {market_now.strftime('%Z')} ({mkt_offset})"
 
             return (f"Status: {conn_status}\n"
                     f"Logic: {logic_status}\n"
                     f"MarketTimes: {mt_status}{mt_details}\n"
-                    f"SysTime: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                    f"SysTime: {sys_now.strftime('%Y-%m-%d %H:%M:%S %Z')}"
+                    f"{tz_msg}")
         
         async def get_positions():
             if not connector.is_connected():
@@ -354,6 +372,11 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             # IMPORTANT: We allow pass-through if we hold a 0DTE option, 
             # even if market_clock.can_manage_positions() is False (e.g. last 5 mins).
             
+            # If the market is literally closed, we can never trade options. Sleep.
+            if not market_clock.is_market_open():
+                await asyncio.sleep(60)
+                continue
+
             is_market_active = market_clock.can_manage_positions()
             has_0dte = False
             today_str = market_clock.get_current_time().strftime('%Y%m%d')
@@ -363,9 +386,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     has_0dte = True
                     break
             
-            # If market is closed AND we don't have urgent 0DTEs to close, we sleep.
+            # If market is open but outside the manage window, AND we don't have urgent 0DTEs, we sleep.
             if not is_market_active and not has_0dte:
-                # logger.info("Market Closed / Outside Window - Sleeping")
+                # logger.info("Market Outside Management Window - Sleeping")
                 await asyncio.sleep(60)
                 continue
 
