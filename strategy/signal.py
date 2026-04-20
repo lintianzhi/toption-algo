@@ -24,7 +24,7 @@ class SignalGenerator:
         self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
         return self.tiers[0]
 
-    def get_dip_sell_signal(self, current_price, vxn_value, rule):
+    def get_dip_sell_signal(self, current_price, vxn_value, rule, add_qty):
         """
         Generates signal for Dip Sell Put rule.
         Uses rule-specific OTM percentage and DTE.
@@ -40,13 +40,13 @@ class SignalGenerator:
         
         return {
             'action': 'OPEN',
-            'qty': rule['add_qty'],
+            'qty': add_qty,
             'strike': target_strike,
             'dte': rule_dte,
             'reason': f"DIP SELL: Drop {rule['drop_pct']}% (Target {otm_pct*100:.1f}% OTM, {rule_dte} DTE)",
             'context': {
                 'drop_pct': rule['drop_pct'],
-                'add_qty': rule['add_qty'],
+                'add_qty': add_qty,
                 'target_strike': target_strike,
                 'otm_pct': otm_pct,
                 'dte': rule_dte

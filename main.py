@@ -525,9 +525,11 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         continue
                         
                     if drop_pct >= rule['drop_pct']:
-                        if current_sp_qty + rule['add_qty'] <= rule['max_pos']:
+                        if current_sp_qty < rule['max_pos']:
+
+                            max_add_qty = math.min(rule['max_pos'] - current_sp_qty, rule['add_qty'])
                             # Trigger!
-                            dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule)
+                            dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule, max_add_qty)
                             
                             logger.info(f"DIP SELL Triggered: {dip_signal}")
                             
@@ -560,8 +562,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                             total_exposure = fresh_qty + pending_qty
                             
-                            if total_exposure + rule['add_qty'] > rule['max_pos']:
-                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {rule['add_qty']} > {rule['max_pos']})")
+                            if total_exposure + max_add_qty > rule['max_pos']:
+                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {max_add_qty} > {rule['max_pos']})")
                                 continue
 
                             # Execute
