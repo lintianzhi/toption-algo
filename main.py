@@ -550,7 +550,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     if drop_pct >= rule['drop_pct']:
                         if current_sp_qty < rule['max_pos']:
 
-                            max_add_qty = math.min(rule['max_pos'] - current_sp_qty, rule['add_qty'])
+                            max_add_qty = min(rule['max_pos'] - current_sp_qty, rule['add_qty'])
                             # Trigger!
                             dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule, max_add_qty)
                             
