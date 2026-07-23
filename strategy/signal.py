@@ -53,7 +53,7 @@ class SignalGenerator:
             }
         }
 
-    def check_entry_signal(self, current_price, vxn_value, existing_positions):
+    def check_entry_signal(self, current_price, vxn_value, existing_positions, current_stock_lots=0):
         """
         Checks if we should open a NEW position.
         """
@@ -72,12 +72,13 @@ class SignalGenerator:
             tier_info = self.tiers[0]
             
         target_qty = tier_info['qty']
+        adjusted_target_qty = max(0, target_qty - current_stock_lots)
         current_qty = sum(abs(p.position) for p in existing_positions)
         
-        if current_qty >= target_qty:
+        if current_qty >= adjusted_target_qty:
             return None
 
-        qty_to_open = target_qty - current_qty
+        qty_to_open = adjusted_target_qty - current_qty
         otm_pct = tier_info['otm_pct']
         
         target_strike_raw = current_price * (1 + otm_pct)
@@ -88,14 +89,16 @@ class SignalGenerator:
             'qty': int(qty_to_open),
             'strike': target_strike,
             'dte': self.config['strategy']['entry']['dte'],
-            'reason': f"VXN {vxn_value} -> Target {target_qty}x (Current {current_qty}x)",
+            'reason': f"VXN {vxn_value} -> Target {target_qty}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x)",
             'context': {
                 'vxn_value': vxn_value,
                 'current_price': current_price,
                 'target_strike': target_strike,
                 'tier_otm_pct': otm_pct,
                 'current_qty': current_qty,
-                'target_qty': target_qty
+                'target_qty': target_qty,
+                'current_stock_lots': current_stock_lots,
+                'adjusted_target_qty': adjusted_target_qty
             }
         }
 
@@ -140,57 +143,4 @@ class SignalGenerator:
                     }
                 }
 
-        # CLOSE Condition 3: Time Exit (Relative to Close)
-        # ONLY apply to positions expiring TODAY (0DTE)
-        time_exit_config = self.close_config.get('time_exit', {})
-        expiry_str = position.get('expiry', '')
-        today_str = time_now.strftime('%Y%m%d')
-
-        # Debug: Check if we are handling a 0DTE option
-        if expiry_str == today_str:
-            if not market_close_time:
-                self.logger.warning(f"0DTE Detected ({expiry_str}) but Market Close Time missing! Cannot execute Time Exit.")
-            elif time_exit_config.get('enabled'):
-                mins_before = time_exit_config.get('minutes_before_close', 15)
-                
-                # Calculate Deadline
-                close_dt = datetime.combine(time_now.date(), market_close_time)
-                if time_now.tzinfo:
-                    close_dt = close_dt.replace(tzinfo=time_now.tzinfo)
-                    
-                deadline_dt = close_dt - timedelta(minutes=mins_before)
-                
-                # Check Time
-                if time_now >= deadline_dt:
-                    return {
-                        'action': 'CLOSE',
-                        'reason': 'TIME_EXIT_0DTE',
-                        'context': {
-                            'time_now': str(time_now.time()),
-                            'deadline': str(deadline_dt.time()),
-                            'minutes_before_close': mins_before,
-                            'expiry': expiry_str
-                        }
-                    }
-                else:
-                    # Log countdown every once in a while (or rely on debug level)
-                    self.logger.debug(f"0DTE Monitor: Now {time_now.time()} < Deadline {deadline_dt.time()}")
-
-        # ROLL Logic
-        roll_trigger = self.roll_config['trigger_itm_pct']
-        
-        if current_price < strike:
-            itm_pct = (strike - current_price) / strike
-            if itm_pct > roll_trigger:
-                return {
-                    'action': 'ROLL',
-                    'reason': 'ITM_PROTECTION',
-                    'context': {
-                        'strike': strike,
-                        'current_price': current_price,
-                        'itm_pct': round(itm_pct, 4),
-                        'roll_threshold': roll_trigger
-                    }
-                }
-        
         return None # Hold

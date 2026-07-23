@@ -24,6 +24,7 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         self.mock_feed.ib = MagicMock()
         self.mock_feed.ib.reqMktData = MagicMock()
         self.mock_feed.ib.reqSecDefOptParamsAsync = AsyncMock()
+        self.mock_feed.ib.reqContractDetailsAsync = AsyncMock()
         self.mock_feed.ib.qualifyContractsAsync = AsyncMock()
         self.mock_feed.ib.qualifyContracts = MagicMock()
         
@@ -52,14 +53,15 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         # When checking current contract price
         self.mock_feed.ib.reqMktData.return_value = mock_ticker_close
         
-        # Mock Option Chain Search:
-        # 1. Option Params (Expirations)
-        mock_chain = MagicMock()
-        mock_chain.exchange = 'SMART'
-        mock_chain.expirations = ['20231220'] # +10 days (Valid range)
-        mock_chain.strikes = [99, 100] # Strikes <= Current (100)
+        # Mock Option Chain Search using reqContractDetailsAsync
+        from ib_insync import Option
         
-        self.mock_feed.ib.reqSecDefOptParamsAsync.return_value = [mock_chain]
+        mock_detail_97 = MagicMock()
+        mock_detail_97.contract = Option('QQQ', '20231220', 97, 'P', 'SMART')
+        mock_detail_98 = MagicMock()
+        mock_detail_98.contract = Option('QQQ', '20231220', 98, 'P', 'SMART')
+        
+        self.mock_feed.ib.reqContractDetailsAsync.return_value = [mock_detail_97, mock_detail_98]
         
         # Mock qualifyContractsAsync to return the contract passed to it
         async def side_effect_qualify(*args):
@@ -67,39 +69,33 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         self.mock_feed.ib.qualifyContractsAsync.side_effect = side_effect_qualify
         
         # 2. Market Data for Candidates: Bid Price (Sell to Open)
-        # We need to simulate that Strike 99 has Bid=1.20 (> 1.00, Credit!)
-        # Strike 100 has Bid=1.50 (Even more credit)
+        # Simulate Strike 98 bid=0.80 (gives no credit since close cost is 1.00)
+        # Simulate Strike 97 bid=1.20 (gives +0.20 credit)
         
-        # Because `reqMktData` is called multiple times, we use side_effect
         def side_effect_reqMktData(contract, *args):
             ticker = MagicMock()
-            # If checking close cost
             if contract == current_contract:
                 ticker.ask = 1.00
                 return ticker
             
-            # If checking candidate
-            # Need to handle newly created Option objects
-            # We check the strike attribute
             strike = getattr(contract, 'strike', 0)
-            if strike == 99:
+            if strike == 97:
                 ticker.bid = 1.20
-            elif strike == 100:
-                ticker.bid = 1.50
+            elif strike == 98:
+                ticker.bid = 0.80
             else:
-                ticker.bid = 0.0 # No bid
+                ticker.bid = 0.0
             return ticker
         
         self.mock_feed.ib.reqMktData.side_effect = side_effect_reqMktData
-
+ 
         # Run Test
         result_contract = await self.roll_finder.find_best_roll(current_contract, current_price=98)
         
         self.assertIsNotNone(result_contract)
-        # We expect the LOWEST strike that gives credit.
-        # Strike 99 gives 1.20 (Credit +0.20). Strike 100 gives 1.50 (Credit +0.50).
-        # Strategy prefers lowest strike for safety if credit > 0.
-        self.assertEqual(result_contract.strike, 99)
+        # We expect strike 97 because strike 98 (highest / checked first) does not yield net credit,
+        # while strike 97 does.
+        self.assertEqual(result_contract.strike, 97)
 
 if __name__ == '__main__':
     unittest.main()

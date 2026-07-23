@@ -15,7 +15,10 @@ class DataFeed:
         self.exchange = config['symbol']['exchange']
         self.currency = config['symbol']['currency']
 
-        self.underlying_contract = Stock(self.underlying_symbol, self.exchange, self.currency)
+        # QQQ trades on NASDAQ (represented as ISLAND in IBKR).
+        # Using 'ISLAND' for QQQ stock market data requests avoids Error 10089 caused by SMART routing to unsubscribed exchanges.
+        stock_exchange = 'ISLAND' if self.underlying_symbol == 'QQQ' else self.exchange
+        self.underlying_contract = Stock(self.underlying_symbol, stock_exchange, self.currency)
         self.vol_contract = Index(self.vol_symbol, 'CBOE', 'USD') # Volatility is typically CBOE/USD
 
     async def get_market_price(self, contract):

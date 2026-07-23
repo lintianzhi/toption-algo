@@ -46,7 +46,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
     connector = IBConnector(
         host=config['ibkr']['host'],
         port=config['ibkr']['port'],
-        client_id=config['ibkr']['client_id']
+        client_id=config['ibkr']['client_id'],
+        allow_delayed_data=config.get('ibkr', {}).get('allow_delayed_data', False)
     )
     audit_logger = AuditLogger()
     
@@ -97,35 +98,148 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 return "❌ IBKR Disconnected"
             
             # Fetch Market Data for Header
-            market_info = ""
+            market_header = ""
             if feed:
                 try:
                     price = await feed.get_underlying_price()
                     vxn = await feed.get_vxn()
                     symbol = config['symbol']['underlying']
                     vol_idx = config['symbol']['volatility_index']
-                    market_info = f"📉 Market: {symbol}={price:.2f} | {vol_idx}={vxn:.2f}\n"
-                    market_info += "──────────────────────\n"
+                    market_header = f"📉 Market: {symbol}={price:.2f} | {vol_idx}={vxn:.2f}\n"
                 except Exception:
                     pass
 
-            positions = await connector.ib.reqPositionsAsync()
-            lines = []
-            for p in positions:
-                if p.position != 0:
-                    # Correct multiplier logic for options vs stocks
-                    multiplier = 1.0
-                    if p.contract.secType == 'OPT' and p.contract.multiplier:
-                        try:
-                            multiplier = float(p.contract.multiplier)
-                        except ValueError:
-                            multiplier = 100.0 # Default for options if parsing fails
+            try:
+                positions = await asyncio.wait_for(connector.ib.reqPositionsAsync(), timeout=5.0)
+            except asyncio.TimeoutError:
+                return "❌ Timeout fetching positions from IBKR"
+            except Exception as e:
+                return f"❌ Error fetching positions: {e}"
+
+            active_positions = [p for p in positions if p.position != 0]
+
+            # Request market data for each active position
+            tickers = {}
+            for p in active_positions:
+                contract = p.contract
+                if contract and contract.secType in ('OPT', 'STK'):
+                    import copy
+                    contract_copy = copy.copy(contract)
+                    if contract_copy.secType == 'STK' and contract_copy.symbol == 'QQQ':
+                        contract_copy.exchange = 'ISLAND'
+                    else:
+                        contract_copy.exchange = 'SMART'
+                    try:
+                        tickers[contract.conId] = connector.ib.reqMktData(contract_copy, '', False, False)
+                    except Exception:
+                        pass
+
+            # Wait briefly for prices to populate (up to 1.5 seconds, check every 0.1 seconds)
+            if tickers:
+                start_time = datetime.now()
+                while (datetime.now() - start_time).total_seconds() < 1.5:
+                    all_resolved = True
+                    for conId, ticker in tickers.items():
+                        if ticker:
+                            mp = ticker.marketPrice()
+                            if mp != mp or mp <= 0.0:
+                                all_resolved = False
+                                break
+                        else:
+                            all_resolved = False
+                            break
+                    if all_resolved:
+                        break
+                    await asyncio.sleep(0.1)
+
+            # 1. Try to get official broker Daily PnL (includes today's trades and commissions)
+            broker_daily_pnl = float('nan')
+            account = config.get('account', {}).get('id') or (connector.ib.managedAccounts()[0] if connector.ib.managedAccounts() else "")
+            if not account:
+                logger.warning("Account ID is empty (managedAccounts is empty). Cannot fetch broker PnL.")
+            else:
+                try:
+                    # Search existing PnL subscription first to avoid AssertionError in ib_insync
+                    pnl_obj = None
+                    for p in connector.ib.pnl():
+                        if p.account == account and getattr(p, 'modelCode', '') == '':
+                            pnl_obj = p
+                            break
+                    if not pnl_obj:
+                        pnl_obj = connector.ib.reqPnL(account)
                     
-                    avg_price = p.avgCost / multiplier
-                    lines.append(f"{p.contract.localSymbol}: {p.position} (Avg: {avg_price:.2f})")
+                    # Wait briefly if dailyPnL is NaN (up to 1.0 second, check every 0.1 seconds)
+                    if pnl_obj and pnl_obj.dailyPnL != pnl_obj.dailyPnL:
+                        start_time = datetime.now()
+                        while (datetime.now() - start_time).total_seconds() < 1.0:
+                            if pnl_obj.dailyPnL == pnl_obj.dailyPnL:
+                                break
+                            await asyncio.sleep(0.1)
+                            
+                    if pnl_obj and pnl_obj.dailyPnL == pnl_obj.dailyPnL: # NaN check
+                        broker_daily_pnl = pnl_obj.dailyPnL
+                except Exception as e:
+                    logger.error(f"Error fetching broker PnL: {e}", exc_info=True)
+
+            calculated_daily_pnl = 0.0
+            daily_pnl_valid = False
+
+            lines = []
+            for p in active_positions:
+                # Correct multiplier logic for options vs stocks
+                multiplier = 1.0
+                if p.contract.secType == 'OPT' and p.contract.multiplier:
+                    try:
+                        multiplier = float(p.contract.multiplier)
+                    except ValueError:
+                        multiplier = 100.0 # Default for options if parsing fails
+                
+                avg_price = p.avgCost / multiplier
+                ticker = tickers.get(p.contract.conId)
+                
+                market_price = float('nan')
+                prev_close = float('nan')
+                if ticker:
+                    mp = ticker.marketPrice()
+                    if mp == mp and mp > 0:
+                        market_price = mp
+                    if ticker.close == ticker.close and ticker.close > 0:
+                        prev_close = ticker.close
+                    elif ticker.delayedClose == ticker.delayedClose and ticker.delayedClose > 0:
+                        prev_close = ticker.delayedClose
+
+                if market_price == market_price and market_price > 0:
+                    pnl = (market_price - avg_price) * p.position * multiplier
+                    pnl_str = f"{pnl:+.2f}"
+                    
+                    if prev_close == prev_close and prev_close > 0:
+                        daily_pnl = (market_price - prev_close) * p.position * multiplier
+                        calculated_daily_pnl += daily_pnl
+                        daily_pnl_valid = True
+                        
+                    lines.append(
+                        f"{p.contract.localSymbol}: {p.position} "
+                        f"(Avg: {avg_price:.2f} | Last: {market_price:.2f} | PnL: {pnl_str})"
+                    )
+                else:
+                    lines.append(
+                        f"{p.contract.localSymbol}: {p.position} "
+                        f"(Avg: {avg_price:.2f} | Last: N/A | PnL: N/A)"
+                    )
             
+            # Construct header parts (dual PnL display)
+            pnl_lines = []
+            acc_display = f" ({account})" if account else ""
+            if broker_daily_pnl == broker_daily_pnl:
+                pnl_lines.append(f"💰 Account Daily PnL{acc_display}: {broker_daily_pnl:+.2f}")
+            if daily_pnl_valid:
+                pnl_lines.append(f"📊 Positions Daily PnL: {calculated_daily_pnl:+.2f}")
+                
+            daily_pnl_line = "\n".join(pnl_lines) + "\n" if pnl_lines else ""
+
+            divider = "──────────────────────\n"
             pos_text = "\n".join(lines) if lines else "No open positions."
-            return f"{market_info}{pos_text}"
+            return f"{market_header}{daily_pnl_line}{divider}{pos_text}"
 
         async def stop_logic():
             context.trading_enabled = False
@@ -289,6 +403,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             try:
                 underlying_price = await feed.get_underlying_price()
                 vxn_value = await feed.get_vxn() 
+                if underlying_price <= 0.0 or vxn_value <= 0.0:
+                    logger.error(f"Invalid market data received (Timeout or Unresolved): QQQ={underlying_price:.2f}, VXN={vxn_value:.2f}. Skipping loop iteration.")
+                    await asyncio.sleep(5)
+                    continue
             except Exception as e:
                 logger.error(f"Data Fetch Error: {e}")
                 await asyncio.sleep(10)
@@ -326,36 +444,47 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
             # --- FEATURE: Sell if Exercised (Long Stock) ---
             stock_positions = [p for p in positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'STK']
-            for pos in stock_positions:
-                if pos.position > 0:
-                    # Check if we already have a pending sell order for this stock
-                    is_pending_sell = False
-                    for trade in open_orders:
-                        if trade.contract.secType == 'STK' and trade.contract.symbol == underlying_symbol and trade.order.action == 'SELL':
+            current_stock_qty = sum(pos.position for pos in stock_positions)
+            current_stock_lots = int(current_stock_qty // 100)
+            
+            max_held_stock_lots = config['strategy'].get('assignment', {}).get('max_held_stock_lots', 0)
+            max_held_shares = max_held_stock_lots * 100
+            excess_qty = int(current_stock_qty - max_held_shares)
+            
+            if excess_qty > 0:
+                # Check if we already have a pending sell order for this stock
+                is_pending_sell = False
+                for trade in open_orders:
+                    if trade.contract.secType == 'STK' and trade.contract.symbol == underlying_symbol and trade.order.action == 'SELL':
+                        if trade.order.totalQuantity == excess_qty:
                             is_pending_sell = True
-                            break
-                    
-                    if is_pending_sell: continue
-
-                    msg = f"ASSIGNMENT DETECTED: Holding {pos.position} {underlying_symbol}. Selling..."
+                        else:
+                            logger.info(f"Cancelling incorrect pending stock sell order (Qty: {trade.order.totalQuantity} vs Expected: {excess_qty})")
+                            connector.ib.cancelOrder(trade.order)
+                        break
+                
+                if not is_pending_sell:
+                    msg = f"ASSIGNMENT/EXCESS DETECTED: Holding {current_stock_qty} {underlying_symbol} (Max allowed: {max_held_shares}). Selling excess {excess_qty}..."
                     logger.warning(msg)
                     if bot: await bot.send_message(msg, level='ALERT')
                     
                     try:
                         from ib_insync import Stock
-                        sell_contract = Stock(pos.contract.symbol, 'SMART', pos.contract.currency)
+                        ref_contract = stock_positions[0].contract if stock_positions else None
+                        currency = ref_contract.currency if ref_contract else config['symbol']['currency']
+                        sell_contract = Stock(underlying_symbol, 'SMART', currency)
                         
-                        trade = await executor.place_order(sell_contract, 'SELL', abs(pos.position))
+                        trade = await executor.place_order(sell_contract, 'SELL', excess_qty)
                         
                         trace_id = str(uuid.uuid4())
                         audit_logger.log_trade(
-                            'CLOSE_ASSIGNMENT', sell_contract.localSymbol, abs(pos.position), trade.order.lmtPrice,
-                            "Assigned Stock - Auto Sell", {'reason': 'assignment_protection'}, trace_id=trace_id
+                            'CLOSE_ASSIGNMENT', sell_contract.localSymbol, excess_qty, trade.order.lmtPrice if trade else 0,
+                            "Assigned Stock - Auto Sell Excess", {'reason': 'assignment_protection', 'excess_qty': excess_qty}, trace_id=trace_id
                         )
                         if trade: audit_logger.log_execution(trace_id, trade)
                             
                         logger.info(f"Placed sell order: {trade}")
-                        if bot: await bot.send_message(f"Placed Assignment Sell Order: {trade.orderStatus.status}", level='INFO')
+                        if bot and trade: await bot.send_message(f"Placed Assignment Sell Order: {trade.orderStatus.status}", level='INFO')
                     except Exception as e:
                         logger.error(f"Failed to sell assigned stock: {e}")
                         if bot: await bot.send_message(f"FAILED to sell assigned stock: {e}", level='ALERT')
@@ -392,12 +521,125 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 await asyncio.sleep(60)
                 continue
 
-            # 5. Check Exit/Roll Signals
+            # --- Pre-fetch Option Market Data ---
+            positions_data = {}
             for pos in underlying_opt_positions:
                 contract = pos.contract
-                contract.exchange = 'SMART' 
+                contract.exchange = 'SMART'
+                opt_ticker = connector.ib.reqMktData(contract, '', False, False)
+                positions_data[contract.conId] = {
+                    'pos': pos,
+                    'ticker': opt_ticker
+                }
+            
+            await asyncio.sleep(0.5)
+            
+            resolved_positions = []
+            for conId, data in positions_data.items():
+                pos = data['pos']
+                ticker = data['ticker']
+                contract = pos.contract
                 
-                # Check pending orders
+                multiplier = 1.0
+                if contract.secType == 'OPT' and contract.multiplier:
+                    try:
+                        multiplier = float(contract.multiplier)
+                    except ValueError:
+                        multiplier = 100.0
+                
+                avg_price = pos.avgCost / multiplier
+                current_delta = ticker.modelGreeks.delta if ticker.modelGreeks else 0.0
+                
+                resolved_positions.append({
+                    'pos': pos,
+                    'contract': contract,
+                    'avgPrice': avg_price,
+                    'marketPrice': ticker.marketPrice(),
+                    'strike': contract.strike,
+                    'expiry': contract.lastTradeDateOrContractMonth,
+                    'delta': current_delta,
+                    'multiplier': multiplier
+                })
+
+            # --- 0DTE Time Exit Evaluation ---
+            forced_0dte_closes = {}
+            time_exit_config = config['strategy']['close'].get('time_exit', {})
+            if time_exit_config.get('enabled') and market_clock.is_time_data_ready() and market_clock.is_market_open():
+                mins_before = time_exit_config.get('minutes_before_close', 15)
+                close_dt = datetime.combine(market_clock.get_current_time().date(), market_clock.market_close_time)
+                if market_clock.get_current_time().tzinfo:
+                    close_dt = close_dt.replace(tzinfo=market_clock.get_current_time().tzinfo)
+                deadline_dt = close_dt - timedelta(minutes=mins_before)
+                
+                if market_clock.get_current_time() >= deadline_dt:
+                    today_str = market_clock.get_current_time().strftime('%Y%m%d')
+                    opts_0dte = [p for p in resolved_positions if p['expiry'] == today_str]
+                    
+                    if opts_0dte:
+                        itm_0dte = []
+                        otm_0dte = []
+                        for p_data in opts_0dte:
+                            if p_data['strike'] >= underlying_price:
+                                itm_0dte.append(p_data)
+                            else:
+                                otm_0dte.append(p_data)
+                        
+                        for p_data in otm_0dte:
+                            forced_0dte_closes[p_data['contract'].conId] = abs(p_data['pos'].position)
+                        
+                        total_itm_0dte_qty = sum(abs(p_data['pos'].position) for p_data in itm_0dte)
+                        excess_to_close = (current_stock_lots + total_itm_0dte_qty) - max_held_stock_lots
+                        
+                        if excess_to_close > 0:
+                            itm_0dte_sorted = sorted(itm_0dte, key=lambda p: p['strike'], reverse=True)
+                            remaining_excess = excess_to_close
+                            for p_data in itm_0dte_sorted:
+                                if remaining_excess <= 0:
+                                    break
+                                qty_size = abs(p_data['pos'].position)
+                                close_qty = min(qty_size, remaining_excess)
+                                forced_0dte_closes[p_data['contract'].conId] = forced_0dte_closes.get(p_data['contract'].conId, 0) + close_qty
+                                remaining_excess -= close_qty
+
+            # --- Roll Evaluation ---
+            forced_rolls = {}
+            roll_config = config['strategy'].get('roll', {})
+            if roll_config.get('enabled', True):
+                roll_trigger = roll_config.get('trigger_itm_pct', 0.01)
+                roll_triggered_positions = []
+                
+                for p_data in resolved_positions:
+                    if p_data['strike'] > underlying_price:
+                        itm_pct = (p_data['strike'] - underlying_price) / p_data['strike']
+                        if itm_pct > roll_trigger:
+                            pos_qty = abs(p_data['pos'].position)
+                            fc_qty = forced_0dte_closes.get(p_data['contract'].conId, 0)
+                            available_qty = pos_qty - fc_qty
+                            if available_qty > 0:
+                                roll_triggered_positions.append((p_data, available_qty))
+                
+                if roll_triggered_positions:
+                    total_roll_triggered_qty = sum(q for p_data, q in roll_triggered_positions)
+                    capacity = max(0, max_held_stock_lots - current_stock_lots)
+                    excess_to_roll = total_roll_triggered_qty - capacity
+                    
+                    if excess_to_roll > 0:
+                        roll_triggered_sorted = sorted(roll_triggered_positions, key=lambda item: item[0]['marketPrice'])
+                        remaining_excess = excess_to_roll
+                        for p_data, q in roll_triggered_sorted:
+                            if remaining_excess <= 0:
+                                break
+                            roll_qty = min(q, remaining_excess)
+                            forced_rolls[p_data['contract'].conId] = roll_qty
+                            remaining_excess -= roll_qty
+
+            # 5. Check Exit/Roll Signals
+            for p_data in resolved_positions:
+                pos = p_data['pos']
+                contract = p_data['contract']
+                avg_price = p_data['avgPrice']
+                multiplier = p_data['multiplier']
+                
                 is_pending = False
                 for trade in open_orders:
                     if trade.contract.conId == contract.conId: is_pending = True; break
@@ -407,41 +649,51 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 
                 if is_pending: continue
 
-                # Get Data
-                opt_ticker = connector.ib.reqMktData(contract, '', False, False)
-                await asyncio.sleep(0.5)
-                current_delta = opt_ticker.modelGreeks.delta if opt_ticker.modelGreeks else 0.0
+                forced_close_qty = forced_0dte_closes.get(contract.conId, 0)
+                forced_roll_qty = forced_rolls.get(contract.conId, 0)
                 
-                # Correct Avg Price calculation based on multiplier
-                # For options, multiplier is usually 100
-                multiplier = 1.0
-                if contract.secType == 'OPT' and contract.multiplier:
-                    try:
-                        multiplier = float(contract.multiplier)
-                    except ValueError:
-                        multiplier = 100.0 # Default fallback
+                signal = None
+                qty = 0
                 
-                avg_price = pos.avgCost / multiplier
-
-                pos_data = {
-                    'avgPrice': avg_price,
-                    'marketPrice': opt_ticker.marketPrice(),
-                    'strike': contract.strike,
-                    'expiry': contract.lastTradeDateOrContractMonth,
-                    'delta': current_delta
-                }
-                
-                signal = strategy.check_exit_signal(
-                    pos_data, underlying_price, current_delta, 
-                    market_clock.get_current_time(), 
-                    market_close_time=market_clock.market_close_time
-                )
+                if forced_close_qty > 0:
+                    signal = {
+                        'action': 'CLOSE',
+                        'reason': 'TIME_EXIT_0DTE_FORCED',
+                        'context': {
+                            'reason': '0DTE forced exit (exceeds stock limits or OTM safety)',
+                            'forced_qty': forced_close_qty
+                        }
+                    }
+                    qty = forced_close_qty
+                elif forced_roll_qty > 0:
+                    signal = {
+                        'action': 'ROLL',
+                        'reason': 'ITM_PROTECTION_FORCED',
+                        'context': {
+                            'strike': contract.strike,
+                            'current_price': underlying_price,
+                            'forced_roll_qty': forced_roll_qty
+                        }
+                    }
+                    qty = forced_roll_qty
+                else:
+                    pos_data = {
+                        'avgPrice': avg_price,
+                        'marketPrice': p_data['marketPrice'],
+                        'strike': contract.strike,
+                        'expiry': contract.lastTradeDateOrContractMonth,
+                        'delta': p_data['delta']
+                    }
+                    signal = strategy.check_exit_signal(
+                        pos_data, underlying_price, p_data['delta'], 
+                        market_clock.get_current_time(), 
+                        market_close_time=market_clock.market_close_time
+                    )
+                    qty = abs(pos.position)
                 
                 if signal:
                     logger.info(f"Signal Generated: {signal} for {contract.localSymbol}")
                     if bot: await bot.send_message(f"Signal: {signal['action']} {contract.localSymbol} ({signal['reason']})", level='INFO')
-                    
-                    qty = abs(pos.position)
                     from ib_insync import Option
                     clean_contract = Option(
                         symbol=contract.symbol,
@@ -548,9 +800,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         continue
                         
                     if drop_pct >= rule['drop_pct']:
-                        if current_sp_qty < rule['max_pos']:
+                        adjusted_max_pos = max(0, rule['max_pos'] - current_stock_lots)
+                        if current_sp_qty < adjusted_max_pos:
 
-                            max_add_qty = min(rule['max_pos'] - current_sp_qty, rule['add_qty'])
+                            max_add_qty = min(adjusted_max_pos - current_sp_qty, rule['add_qty'])
                             # Trigger!
                             dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule, max_add_qty)
                             
@@ -585,8 +838,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                             total_exposure = fresh_qty + pending_qty
                             
-                            if total_exposure + max_add_qty > rule['max_pos']:
-                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {max_add_qty} > {rule['max_pos']})")
+                            if total_exposure + max_add_qty > adjusted_max_pos:
+                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {max_add_qty} > {adjusted_max_pos})")
                                 continue
 
                             # Execute
@@ -626,7 +879,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     await asyncio.sleep(60)
                     continue
 
-                entry_signal = strategy.check_entry_signal(underlying_price, vxn_value, underlying_opt_positions)
+                entry_signal = strategy.check_entry_signal(
+                    underlying_price, vxn_value, underlying_opt_positions, 
+                    current_stock_lots=current_stock_lots
+                )
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
                     logger.info(f"Entry Signal: {entry_signal}")

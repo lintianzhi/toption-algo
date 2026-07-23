@@ -3,12 +3,52 @@ import logging
 from ib_insync import IB, util
 
 class IBConnector:
-    def __init__(self, host='127.0.0.1', port=7497, client_id=1):
+    def __init__(self, host='127.0.0.1', port=7497, client_id=1, allow_delayed_data=False):
         self.host = host
         self.port = port
         self.client_id = client_id
+        self.allow_delayed_data = allow_delayed_data
         self.ib = IB()
         self.logger = logging.getLogger(__name__)
+
+    def is_paper_account(self) -> bool:
+        """
+        Detect if connected to a Paper Trading account based on port or managed account IDs.
+        Paper trading default ports: 7497 (TWS Paper), 4002 (Gateway Paper).
+        Paper account IDs typically start with DU, DF, or PA.
+        """
+        if self.port in (7497, 4002):
+            return True
+
+        if self.ib.isConnected():
+            try:
+                accounts = self.ib.managedAccounts()
+                for acc in accounts:
+                    if acc.upper().startswith(('DU', 'DF', 'PA')):
+                        return True
+            except Exception as e:
+                self.logger.warning(f"Failed to check managed accounts: {e}")
+        return False
+
+    def _configure_market_data_type(self):
+        """Configures market data type based on settings and account type."""
+        if self.allow_delayed_data:
+            if self.is_paper_account():
+                self.logger.info("Paper account detected. Setting market data type to Delayed (3).")
+                self.ib.reqMarketDataType(3)
+            else:
+                self.logger.warning("allow_delayed_data is True in config, but connected account is NOT a paper account. Delayed market data is NOT enabled for live trading.")
+
+    def subscribe_pnl(self):
+        """Subscribes to account-level PnL updates for all managed accounts."""
+        try:
+            accounts = self.ib.managedAccounts()
+            if accounts:
+                for acc in accounts:
+                    self.ib.reqPnL(acc)
+                    self.logger.info(f"Subscribed to PnL updates for account: {acc}")
+        except Exception as e:
+            self.logger.warning(f"Failed to subscribe to PnL: {e}")
 
     async def connect(self):
         """Connects to the IBKR TWS/Gateway."""
@@ -25,6 +65,8 @@ class IBConnector:
         try:
             await self.ib.connectAsync(self.host, self.port, self.client_id)
             self.logger.info("Connected to IBKR.")
+            self._configure_market_data_type()
+            self.subscribe_pnl()
         except Exception as e:
             # If Client ID is already in use (flag caught or message check), increment and retry
             if conflict_detected['flag'] or "client id is already in use" in str(e) or "326" in str(e):

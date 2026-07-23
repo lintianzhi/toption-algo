@@ -90,17 +90,25 @@ class TestSignalGenerator(unittest.TestCase):
         self.assertEqual(signal['action'], 'CLOSE')
         self.assertEqual(signal['reason'], 'STOP_LOSS_DELTA')
 
-    def test_roll_trigger(self):
-        """Test Roll Trigger (ITM > 1%)."""
-        # Strike 100. Price 98. ITM = (100-98)/100 = 0.02 (2%). 2% > 1%. -> ROLL
-        pos = {'avgPrice': 1.00, 'marketPrice': 2.00, 'strike': 100, 'expiry': '20231215'}
-        
-        # Delta is moderate (-0.4), so not stop loss yet.
-        signal = self.signal_gen.check_exit_signal(pos, current_price=98, current_delta=-0.40, time_now=datetime.now())
-        
+
+
+    def test_entry_signal_with_stock_lots(self):
+        """Test entry logic adjusts target qty when holding stock."""
+        # Target = 2. Stock lots = 1. Remaining target should be 2 - 1 = 1.
+        # Position = 0. Should open 1 option.
+        signal = self.signal_gen.check_entry_signal(
+            current_price=100, vxn_value=25, existing_positions=[], current_stock_lots=1
+        )
         self.assertIsNotNone(signal)
-        self.assertEqual(signal['action'], 'ROLL')
-        self.assertEqual(signal['reason'], 'ITM_PROTECTION')
+        self.assertEqual(signal['qty'], 1)
+        self.assertEqual(signal['strike'], 99)
+
+        # Target = 2. Stock lots = 2. Remaining target = 0.
+        # Should not open.
+        signal_none = self.signal_gen.check_entry_signal(
+            current_price=100, vxn_value=25, existing_positions=[], current_stock_lots=2
+        )
+        self.assertIsNone(signal_none)
 
 if __name__ == '__main__':
     unittest.main()

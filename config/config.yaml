@@ -5,7 +5,7 @@ account:
 symbol:
   underlying: "QQQ"
   volatility_index: "VXN" # QQQ 对应 VXN, SPY 对应 VIX
-  exchange: "SMART"
+  exchange: "SMART" # ISLAND for paper # SMART for live
   currency: "USD"
 
 strategy:
@@ -26,19 +26,19 @@ strategy:
     tiers:             # VXN 分档逻辑
       # qty: 目标总持仓手数 (Target Total Position)
       # 逻辑: 如果 当前持仓 >= qty, 则不开新仓; 如果 当前持仓 < qty, 则补齐差额
-      - { vxn_min: 0,     vxn_max: 20.37, qty: 2, otm_pct: 0.00 } # 正常 ATM (总持仓目标: 2手)
-      - { vxn_min: 20.37, vxn_max: 22.7,  qty: 4, otm_pct: -0.01 } # (总持仓目标: 4手, 2)
+      - { vxn_min: 0,     vxn_max: 20.37, qty: 2, otm_pct: -0.02 } # 正常 ATM (总持仓目标: 2手)
+      - { vxn_min: 20.37, vxn_max: 22.7,  qty: 4, otm_pct: -0.02 } # (总持仓目标: 4手, 2)
       - { vxn_min: 22.7,  vxn_max: 25.0,  qty: 6, otm_pct: -0.02 } # (总持仓目标: 6手, 补2手)
-      - { vxn_min: 25.0,  vxn_max: 36.0,  qty: 8, otm_pct: -0.03 } # (总持仓目标: 8手, 补2手)
-      - { vxn_min: 36.0,  vxn_max: 45.0,  qty: 10, otm_pct: -0.03 } # (总持仓目标: 10手, 补2手)
-      - { vxn_min: 45.0,  vxn_max: 999.0, qty: 12, otm_pct: -0.03 } # (总持仓目标: 12手, 补2手)
+      - { vxn_min: 25.0,  vxn_max: 36.0,  qty: 8, otm_pct: -0.02 } # (总持仓目标: 8手, 补2手)
+      - { vxn_min: 36.0,  vxn_max: 45.0,  qty: 10, otm_pct: -0.02 } # (总持仓目标: 10手, 补2手)
+      - { vxn_min: 45.0,  vxn_max: 999.0, qty: 12, otm_pct: -0.02 } # (总持仓目标: 12手, 补2手)
   
   dip_sell_put:
     enabled: true
     rules:
-      - { drop_pct: 1.0, max_pos: 8, add_qty: 1, otm_pct: -0.01, dte: 2 } # QQQ down 1%, max pos 4, add 1, 3% OTM, 4 DTE
-      - { drop_pct: 2.0, max_pos: 9, add_qty: 1, otm_pct: -0.02, dte: 3 } # QQQ down 2%, max pos 6, add 1, 5% OTM, 5 DTE
-      - { drop_pct: 3.0, max_pos: 10, add_qty: 1, otm_pct: -0.03, dte: 3 } # QQQ down 2%, max pos 6, add 1, 5% OTM, 5 DTE
+      - { drop_pct: 1.0, max_pos: 10, add_qty: 1, otm_pct: -0.02, dte: 4 } # QQQ down 1%, max pos 4, add 1, 3% OTM, 4 DTE
+      - { drop_pct: 2.0, max_pos: 9, add_qty: 1, otm_pct: -0.02, dte: 4 } # QQQ down 2%, max pos 6, add 1, 5% OTM, 5 DTE
+      - { drop_pct: 3.0, max_pos: 10, add_qty: 1, otm_pct: -0.02, dte: 4 } # QQQ down 2%, max pos 6, add 1, 5% OTM, 5 DTE
 
   roll:
     enabled: true
@@ -58,16 +58,20 @@ strategy:
       enabled: true
       minutes_before_close: 15 # 收盘前 N 分钟平仓 (例如 15:45 if close is 16:00)
 
+  assignment:
+    max_held_stock_lots: 2  # 允许持有的最大 QQQ 手数 (1 手 = 100 股 QQQ)，设为 0 表示不持有 (保留原有立即全平逻辑)
+
 ibkr:
   host: "127.0.0.1"
   port: 7497 # TWS: 7497 (Paper) or 7496 (Live)
 #  port: 4002 # GATEWAY: 4002 (Paper)
   client_id: 1
+  allow_delayed_data: true # 允许使用延迟数据 (仅在 Paper 账户下生效)
 
 logging:
   level: "INFO"
   file: "data/logs/trading.log"
 
 telegram:
-  token: "" # 您的 Telegram Bot Token
-  allowed_users: [] # 允许控制机器人的 User ID 列表 (例如: [12345678, 87654321])
+  token: "8165550528:AAEoVaX_54tWq3dgHD1PoEqaZEyfyvnam-U" # 您的 Telegram Bot Token
+  allowed_users: [7546976708] # 允许控制机器人的 User ID 列表 (例如: [12345678, 87654321])
