@@ -3,3 +3,7 @@ __pycache__
 nohup.out
 data
 1.log
+*.pid
+config/backups/
+.venv/
+qqq_analysis.png

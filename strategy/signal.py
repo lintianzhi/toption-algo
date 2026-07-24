@@ -37,17 +37,32 @@ class SignalGenerator:
         rule_dte = rule.get('dte')
         if rule_dte is None:
             rule_dte = self.config['strategy']['entry']['dte']
+
+        # Protection Long Put (Bull Put Spread) Check
+        long_strike = None
+        protection_cfg = self.config['strategy']['entry'].get('protection', {})
+        if protection_cfg.get('enabled', False):
+            vxn_threshold = protection_cfg.get('vxn_threshold', 30.0)
+            if vxn_value >= vxn_threshold:
+                protection_otm = protection_cfg.get('otm_pct', -0.06)
+                long_strike = round(current_price * (1 + protection_otm))
+
+        signal_reason = f"DIP SELL: Drop {rule['drop_pct']}% (Target {otm_pct*100:.1f}% OTM, {rule_dte} DTE)"
+        if long_strike:
+            signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
         
         return {
             'action': 'OPEN',
             'qty': add_qty,
             'strike': target_strike,
+            'long_strike': long_strike,
             'dte': rule_dte,
-            'reason': f"DIP SELL: Drop {rule['drop_pct']}% (Target {otm_pct*100:.1f}% OTM, {rule_dte} DTE)",
+            'reason': signal_reason,
             'context': {
                 'drop_pct': rule['drop_pct'],
                 'add_qty': add_qty,
                 'target_strike': target_strike,
+                'long_strike': long_strike,
                 'otm_pct': otm_pct,
                 'dte': rule_dte
             }
@@ -84,16 +99,31 @@ class SignalGenerator:
         target_strike_raw = current_price * (1 + otm_pct)
         target_strike = round(target_strike_raw)
         
+        # Protection Long Put (Bull Put Spread) Check
+        long_strike = None
+        protection_cfg = self.config['strategy']['entry'].get('protection', {})
+        if protection_cfg.get('enabled', False):
+            vxn_threshold = protection_cfg.get('vxn_threshold', 30.0)
+            if vxn_value >= vxn_threshold:
+                protection_otm = protection_cfg.get('otm_pct', -0.06)
+                long_strike = round(current_price * (1 + protection_otm))
+
+        signal_reason = f"VXN {vxn_value} -> Target {target_qty}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x)"
+        if long_strike:
+            signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
+
         return {
             'action': 'OPEN',
             'qty': int(qty_to_open),
             'strike': target_strike,
+            'long_strike': long_strike,
             'dte': self.config['strategy']['entry']['dte'],
-            'reason': f"VXN {vxn_value} -> Target {target_qty}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x)",
+            'reason': signal_reason,
             'context': {
                 'vxn_value': vxn_value,
                 'current_price': current_price,
                 'target_strike': target_strike,
+                'long_strike': long_strike,
                 'tier_otm_pct': otm_pct,
                 'current_qty': current_qty,
                 'target_qty': target_qty,

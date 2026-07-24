@@ -26,11 +26,23 @@ is_running() {
     return 1 # Not running
 }
 
+rotate_log() {
+    if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
+        TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+        RAND_NUM=$((1000 + RANDOM % 9000))
+        ARCHIVE_LOG="$BOT_DIR/data/logs/bot_${TIMESTAMP}_${RAND_NUM}.log"
+        mv "$LOG_FILE" "$ARCHIVE_LOG"
+        echo -e "${YELLOW}Archived previous log to: $ARCHIVE_LOG${NC}"
+    fi
+}
+
 start() {
     if is_running; then
         echo -e "${YELLOW}Bot is already running (PID: $(cat "$PID_FILE")).${NC}"
         return
     fi
+
+    rotate_log
 
     echo -e "${GREEN}Starting Bot...${NC}"
     # Run python unbuffered (-u) in background, redirect stdout and stderr to LOG_FILE
@@ -112,6 +124,69 @@ logs() {
     tail -n 50 -f "$LOG_FILE"
 }
 
+# ─── Config Bot Management ───
+CONFIG_BOT_SCRIPT="$BOT_DIR/tools/config_bot.py"
+CONFIG_PID_FILE="$BOT_DIR/config_bot.pid"
+CONFIG_LOG_FILE="$BOT_DIR/data/logs/config_bot.log"
+
+config_is_running() {
+    if [ -f "$CONFIG_PID_FILE" ]; then
+        PID=$(cat "$CONFIG_PID_FILE")
+        if ps -p "$PID" > /dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+config_start() {
+    if config_is_running; then
+        echo -e "${YELLOW}Config Bot is already running (PID: $(cat "$CONFIG_PID_FILE")).${NC}"
+        return
+    fi
+    echo -e "${GREEN}Starting Config Bot...${NC}"
+    nohup "$PYTHON_BIN" -u "$CONFIG_BOT_SCRIPT" >> "$CONFIG_LOG_FILE" 2>&1 &
+    PID=$!
+    echo "$PID" > "$CONFIG_PID_FILE"
+    sleep 1.5
+    if config_is_running; then
+        echo -e "${GREEN}Config Bot started (PID: $PID).${NC}"
+    else
+        echo -e "${RED}Config Bot failed to start. Check: $CONFIG_LOG_FILE${NC}"
+        tail -n 10 "$CONFIG_LOG_FILE"
+    fi
+}
+
+config_stop() {
+    if ! config_is_running; then
+        echo -e "${YELLOW}Config Bot is not running.${NC}"
+        [ -f "$CONFIG_PID_FILE" ] && rm "$CONFIG_PID_FILE"
+        return
+    fi
+    PID=$(cat "$CONFIG_PID_FILE")
+    echo -e "${GREEN}Stopping Config Bot (PID: $PID)...${NC}"
+    kill "$PID"
+    for i in {1..5}; do
+        if ! ps -p "$PID" > /dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    if ps -p "$PID" > /dev/null 2>&1; then
+        kill -9 "$PID"
+    fi
+    rm "$CONFIG_PID_FILE"
+    echo -e "${GREEN}Config Bot stopped.${NC}"
+}
+
+config_status() {
+    if config_is_running; then
+        PID=$(cat "$CONFIG_PID_FILE")
+        UPTIME=$(ps -p "$PID" -o etime= 2>/dev/null | xargs)
+        echo -e "${GREEN}Config Bot: RUNNING${NC} (PID: $PID, Uptime: $UPTIME)"
+    else
+        echo -e "${RED}Config Bot: STOPPED${NC}"
+    fi
+}
+
 case "$1" in
     start)
         start
@@ -124,12 +199,27 @@ case "$1" in
         ;;
     status)
         status
+        config_status
         ;;
     logs)
         logs
         ;;
+    config-start)
+        config_start
+        ;;
+    config-stop)
+        config_stop
+        ;;
+    config-restart)
+        config_stop
+        sleep 1
+        config_start
+        ;;
+    config-status)
+        config_status
+        ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|logs}"
+        echo "Usage: $0 {start|stop|restart|status|logs|config-start|config-stop|config-restart|config-status}"
         exit 1
         ;;
 esac

@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""
+Telegram Config Bot - 独立配置管理工具
+通过 Telegram Inline Keyboard 可视化编辑 config/config.yaml
+独立于交易主程序运行，需要单独的 Bot Token
+"""
+
+import os
+import sys
+import yaml
+import shutil
+import glob
+import logging
+from datetime import datetime
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder, CommandHandler, CallbackQueryHandler,
+    MessageHandler, ContextTypes, filters
+)
+
+# ─── Paths ───
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(BASE_DIR, 'config', 'config.yaml')
+BACKUP_DIR = os.path.join(BASE_DIR, 'config', 'backups')
+BOT_CONFIG = os.path.join(BASE_DIR, 'config', 'config_bot.yaml')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger('ConfigBot')
+
+
+# ══════════════════════════════════════════
+#  YAML Helpers
+# ══════════════════════════════════════════
+
+def load_config():
+    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+        return yaml.safe_load(f)
+
+
+def save_config(data):
+    """Save config with auto-backup before write."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    backup = os.path.join(BACKUP_DIR, f'config_{ts}.yaml')
+    shutil.copy2(CONFIG_PATH, backup)
+    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    logger.info(f"Config saved (auto-backup: {os.path.basename(backup)})")
+
+
+def get_val(data, path):
+    """Get nested value by dot-path, e.g. 'strategy.entry.dte'"""
+    for k in path.split('.'):
+        data = data[int(k)] if isinstance(data, list) else data[k]
+    return data
+
+
+def set_val(data, path, value):
+    """Set nested value by dot-path."""
+    keys = path.split('.')
+    for k in keys[:-1]:
+        data = data[int(k)] if isinstance(data, list) else data[k]
+    last = keys[-1]
+    if isinstance(data, list):
+        data[int(last)] = value
+    else:
+        data[last] = value
+
+
+def parse_value(text, vtype):
+    """Parse and validate user input by expected type."""
+    text = text.strip()
+    if vtype == 'int':
+        return int(text)
+    elif vtype == 'float':
+        return float(text)
+    elif vtype == 'bool':
+        return text.lower() in ('true', '1', 'yes', 'on', '是')
+    return text
+
+
+# ══════════════════════════════════════════
+#  Field Definitions (Editable Registry)
+# ══════════════════════════════════════════
+
+CATS = {
+    'entry': {
+        'icon': '📈', 'name': '开仓 Entry',
+        'fields': [
+            ('strategy.entry.dte',                         'DTE 到期天数',    'int'),
+            ('strategy.entry.protection.enabled',          '对冲保护',        'bool'),
+            ('strategy.entry.protection.vxn_threshold',    'VXN 触发阈值',   'float'),
+            ('strategy.entry.protection.otm_pct',          '保护脚 OTM%',    'float'),
+        ],
+        'array': (
+            'strategy.entry.tiers', 'VXN 分档',
+            [('vxn_min', '下限', 'float'), ('vxn_max', '上限', 'float'),
+             ('qty', '手数', 'int'), ('otm_pct', 'OTM%', 'float')],
+            lambda i, t: f"#{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}",
+        ),
+    },
+    'dip': {
+        'icon': '📉', 'name': '跌买 Dip Sell',
+        'fields': [
+            ('strategy.dip_sell_put.enabled', '启用跌买', 'bool'),
+        ],
+        'array': (
+            'strategy.dip_sell_put.rules', '跌买规则',
+            [('drop_pct', '跌幅%', 'float'), ('max_pos', '最大持仓', 'int'),
+             ('add_qty', '加仓量', 'int'), ('otm_pct', 'OTM%', 'float'), ('dte', 'DTE', 'int')],
+            lambda i, r: f"#{i+1} 跌{r['drop_pct']}% → +{r['add_qty']}手 (max {r['max_pos']}), {r['dte']}DTE",
+        ),
+    },
+    'roll': {
+        'icon': '🔄', 'name': '移仓 Roll',
+        'fields': [
+            ('strategy.roll.enabled',          '启用移仓',       'bool'),
+            ('strategy.roll.trigger_itm_pct',  'ITM 触发%',     'float'),
+            ('strategy.roll.max_days_out',     '最远天数',       'int'),
+            ('strategy.roll.target_credit',    '目标净权利金',   'float'),
+            ('strategy.roll.allow_debit',      '最大净支出',     'float'),
+        ],
+    },
+    'close': {
+        'icon': '💰', 'name': '平仓 Close',
+        'fields': [
+            ('strategy.close.take_profit.enabled',              '止盈',           'bool'),
+            ('strategy.close.take_profit.min_profit_pct',       '止盈收益率',     'float'),
+            ('strategy.close.take_profit.max_price',            '止盈价格上限',   'float'),
+            ('strategy.close.stop_loss.enabled',                '止损',           'bool'),
+            ('strategy.close.stop_loss.max_delta',              '止损 Delta',     'float'),
+            ('strategy.close.time_exit.enabled',                '时间退出',       'bool'),
+            ('strategy.close.time_exit.minutes_before_close',   '收盘前N分钟',   'int'),
+        ],
+    },
+    'assign': {
+        'icon': '🛡️', 'name': '行权 Assignment',
+        'fields': [
+            ('strategy.assignment.max_held_stock_lots',     '最大持股手数',   'int'),
+            ('strategy.assignment.always_roll_within_dte',  '强制Roll天数',   'int'),
+        ],
+    },
+    'exec': {
+        'icon': '⚡', 'name': '执行 Execution',
+        'fields': [
+            ('strategy.execution.algo_wait_seconds',    '追单等待(秒)',   'int'),
+            ('strategy.execution.max_chase_attempts',   '最大追单次数',   'int'),
+            ('strategy.execution.max_bid_ask_spread',   '最大价差($)',    'float'),
+        ],
+    },
+}
+
+
+def find_field_type(path):
+    """Find the expected type for a field path."""
+    for cat in CATS.values():
+        for p, _, ft in cat.get('fields', []):
+            if p == path:
+                return ft
+        if 'array' in cat:
+            arr_path, _, item_fields, _ = cat['array']
+            for f, _, ft in item_fields:
+                if path.startswith(arr_path + '.') and path.endswith('.' + f):
+                    return ft
+    return 'str'
+
+
+# ══════════════════════════════════════════
+#  Auth
+# ══════════════════════════════════════════
+
+def get_allowed_users():
+    try:
+        cfg = load_config()
+        return set(int(uid) for uid in cfg.get('telegram', {}).get('allowed_users', []))
+    except Exception:
+        return set()
+
+
+async def check_auth(update: Update) -> bool:
+    user = update.effective_user
+    if not user or user.id not in get_allowed_users():
+        msg = "⛔ 未授权"
+        if update.callback_query:
+            await update.callback_query.answer(msg, show_alert=True)
+        elif update.message:
+            await update.message.reply_text(msg)
+        return False
+    return True
+
+
+# ══════════════════════════════════════════
+#  Menu Builders
+# ══════════════════════════════════════════
+
+def build_main_menu():
+    buttons = []
+    for key, cat in CATS.items():
+        buttons.append([InlineKeyboardButton(f"{cat['icon']} {cat['name']}", callback_data=f'c:{key}')])
+    buttons.append([
+        InlineKeyboardButton('📋 查看配置', callback_data='show'),
+        InlineKeyboardButton('💾 备份', callback_data='bak'),
+    ])
+    buttons.append([InlineKeyboardButton('⏪ 恢复备份', callback_data='rst')])
+    return '⚙️ *配置管理*\n选择要编辑的模块：', InlineKeyboardMarkup(buttons)
+
+
+def build_category_menu(cat_key):
+    cfg = load_config()
+    cat = CATS[cat_key]
+    lines = [f"{cat['icon']} *{cat['name']}*\n"]
+    buttons = []
+
+    for path, name, ftype in cat['fields']:
+        try:
+            val = get_val(cfg, path)
+        except (KeyError, IndexError, TypeError):
+            val = '⚠️ N/A'
+        display_path = path.replace('.', '/')
+        if ftype == 'bool':
+            icon = '✅' if val else '❌'
+            lines.append(f"{icon} {name}\n  └ `{display_path}`")
+            action_text = f"🔴 关闭 {name}" if val else f"🟢 开启 {name}"
+            buttons.append([InlineKeyboardButton(action_text, callback_data=f't:{path}')])
+        else:
+            lines.append(f"• {name}: `{val}`\n  └ `{display_path}`")
+            buttons.append([InlineKeyboardButton(f"✏️ {name}: {val}", callback_data=f'e:{path}')])
+
+    if 'array' in cat:
+        arr_path, arr_label, _, _ = cat['array']
+        buttons.append([InlineKeyboardButton(f"📊 {arr_label} →", callback_data=f'al:{cat_key}')])
+
+    buttons.append([InlineKeyboardButton('⬅️ 返回', callback_data='m')])
+    return '\n'.join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_array_list(cat_key):
+    cfg = load_config()
+    cat = CATS[cat_key]
+    arr_path, arr_label, _, fmt = cat['array']
+    items = get_val(cfg, arr_path)
+
+    lines = [f"📊 *{arr_label}* ({len(items)} 条)\n"]
+    buttons = []
+
+    for i, item in enumerate(items):
+        lines.append(fmt(i, item))
+        buttons.append([InlineKeyboardButton(f"✏️ #{i+1}", callback_data=f'ai:{cat_key}:{i}')])
+
+    buttons.append([
+        InlineKeyboardButton('➕ 添加', callback_data=f'aa:{cat_key}'),
+        InlineKeyboardButton('⬅️ 返回', callback_data=f'c:{cat_key}'),
+    ])
+    return '\n'.join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_array_item(cat_key, idx):
+    cfg = load_config()
+    cat = CATS[cat_key]
+    arr_path, arr_label, item_fields, _ = cat['array']
+    items = get_val(cfg, arr_path)
+
+    if idx >= len(items):
+        return "❌ 索引越界", InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ 返回', callback_data=f'al:{cat_key}')]])
+
+    item = items[idx]
+    lines = [f"📊 *{arr_label} #{idx+1}*\n"]
+    buttons = []
+
+    for field, name, ftype in item_fields:
+        val = item.get(field, 'N/A')
+        full_path = f"{arr_path}.{idx}.{field}"
+        display_path = full_path.replace('.', '/')
+        lines.append(f"• {name}: `{val}`\n  └ `{display_path}`")
+        cb = f'ae:{cat_key}:{idx}:{field}'
+        buttons.append([InlineKeyboardButton(f"✏️ {name}: {val}", callback_data=cb)])
+
+    buttons.append([
+        InlineKeyboardButton('🗑️ 删除', callback_data=f'ax:{cat_key}:{idx}'),
+        InlineKeyboardButton('⬅️ 返回', callback_data=f'al:{cat_key}'),
+    ])
+    return '\n'.join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_show_config():
+    """Build a human-readable config summary (sensitive fields masked)."""
+    cfg = load_config()
+    s = cfg.get('strategy', {})
+    e = s.get('entry', {})
+    prot = e.get('protection', {})
+
+    lines = ['📋 *当前配置概览*\n']
+
+    # Entry
+    p_icon = '✅' if prot.get('enabled') else '❌'
+    lines.append(f"📈 *Entry*  DTE={e.get('dte', '?')}")
+    lines.append(f"  保护: {p_icon}  VXN≥{prot.get('vxn_threshold', '?')}  OTM {prot.get('otm_pct', '?')}")
+    for i, t in enumerate(e.get('tiers', [])):
+        lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手")
+
+    # Dip
+    dip = s.get('dip_sell_put', {})
+    d_icon = '✅' if dip.get('enabled') else '❌'
+    lines.append(f"\n📉 *Dip Sell*  {d_icon}")
+    for i, r in enumerate(dip.get('rules', [])):
+        lines.append(f"  #{i+1} 跌{r['drop_pct']}% → +{r['add_qty']}手 max{r['max_pos']} {r['dte']}DTE")
+
+    # Roll
+    roll = s.get('roll', {})
+    r_icon = '✅' if roll.get('enabled') else '❌'
+    lines.append(f"\n🔄 *Roll*  {r_icon}  ITM>{roll.get('trigger_itm_pct', '?')}%  max {roll.get('max_days_out', '?')}天")
+    lines.append(f"  目标Credit≥{roll.get('target_credit', '?')}  允许Debit≤{roll.get('allow_debit', '?')}")
+
+    # Close
+    c = s.get('close', {})
+    tp = c.get('take_profit', {})
+    sl = c.get('stop_loss', {})
+    te = c.get('time_exit', {})
+    lines.append(f"\n💰 *Close*")
+    pct = tp.get('min_profit_pct', 0)
+    lines.append(f"  止盈: {'✅' if tp.get('enabled') else '❌'}  ≥{pct}  <${tp.get('max_price', '?')}")
+    lines.append(f"  止损: {'✅' if sl.get('enabled') else '❌'}  Δ>{sl.get('max_delta', '?')}")
+    lines.append(f"  时间: {'✅' if te.get('enabled') else '❌'}  收盘前{te.get('minutes_before_close', '?')}分钟")
+
+    # Assignment
+    a = s.get('assignment', {})
+    lines.append(f"\n🛡️ *Assignment*  持股≤{a.get('max_held_stock_lots', '?')}手  强制Roll≤{a.get('always_roll_within_dte', '?')}天")
+
+    # Execution
+    ex = s.get('execution', {})
+    lines.append(f"\n⚡ *Execution*  {ex.get('algo_wait_seconds', '?')}秒×{ex.get('max_chase_attempts', '?')}次  价差≤${ex.get('max_bid_ask_spread', '?')}")
+
+    # IBKR (sanitized)
+    ibkr = cfg.get('ibkr', {})
+    lines.append(f"\n🔌 *IBKR*  {ibkr.get('host', '?')}:{ibkr.get('port', '?')}")
+
+    return '\n'.join(lines)
+
+
+# ══════════════════════════════════════════
+#  Command Handlers
+# ══════════════════════════════════════════
+
+async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    text, kb = build_main_menu()
+    await update.message.reply_text(text, reply_markup=kb, parse_mode='Markdown')
+
+
+async def cmd_show(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    try:
+        text = build_show_config()
+        await update.message.reply_text(text, parse_mode='Markdown')
+    except Exception as e:
+        await update.message.reply_text(f"❌ 读取配置失败: {e}")
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    await update.message.reply_text(
+        "🤖 *Config Bot*\n\n"
+        "/config — 配置菜单 (Inline Keyboard)\n"
+        "/show — 查看完整配置\n"
+        "/backup — 手动备份配置\n"
+        "/restore — 恢复历史备份\n"
+        "/cancel — 取消当前编辑\n",
+        parse_mode='Markdown'
+    )
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    dst = os.path.join(BACKUP_DIR, f'config_{ts}.yaml')
+    shutil.copy2(CONFIG_PATH, dst)
+    await update.message.reply_text(f"💾 备份完成: `config_{ts}.yaml`", parse_mode='Markdown')
+
+
+async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    if not os.path.exists(BACKUP_DIR):
+        await update.message.reply_text("没有找到备份文件。")
+        return
+    backups = sorted(glob.glob(os.path.join(BACKUP_DIR, 'config_*.yaml')), reverse=True)[:5]
+    if not backups:
+        await update.message.reply_text("没有找到备份文件。")
+        return
+    buttons = []
+    for bp in backups:
+        name = os.path.basename(bp)
+        # Shorten display: config_20260724_163000.yaml → 2026-07-24 16:30:00
+        try:
+            ts_str = name.replace('config_', '').replace('.yaml', '').split('_pre_')[0]
+            dt = datetime.strptime(ts_str, '%Y%m%d_%H%M%S')
+            display = dt.strftime('%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            display = name
+        buttons.append([InlineKeyboardButton(f"📄 {display}", callback_data=f'rc:{name}')])
+    buttons.append([InlineKeyboardButton('⬅️ 取消', callback_data='m')])
+    await update.message.reply_text("选择要恢复的备份：", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('editing', None)
+    context.user_data.pop('editing_name', None)
+    await update.message.reply_text("❌ 已取消编辑。 /config 返回菜单")
+
+
+# ══════════════════════════════════════════
+#  Callback Query Handler (Inline Keyboard)
+# ══════════════════════════════════════════
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await check_auth(update):
+        return
+    await query.answer()
+    data = query.data
+
+    try:
+        # ── Main Menu ──
+        if data == 'm':
+            text, kb = build_main_menu()
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+
+        # ── Category ──
+        elif data.startswith('c:'):
+            cat_key = data[2:]
+            text, kb = build_category_menu(cat_key)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+
+        # ── Toggle Boolean ──
+        elif data.startswith('t:'):
+            path = data[2:]
+            cfg = load_config()
+            old = get_val(cfg, path)
+            set_val(cfg, path, not old)
+            save_config(cfg)
+            # Find category to refresh menu
+            cat_key = _find_cat_for_path(path)
+            if cat_key:
+                text, kb = build_category_menu(cat_key)
+                name = _find_field_name(path)
+                action_result = f"✅ 已开启 {name}" if not old else f"❌ 已关闭 {name}"
+                await query.edit_message_text(text + f"\n\n{action_result} → 重启主程序生效", reply_markup=kb, parse_mode='Markdown')
+
+        # ── Edit Scalar Field ──
+        elif data.startswith('e:'):
+            path = data[2:]
+            cfg = load_config()
+            val = get_val(cfg, path)
+            name = _find_field_name(path)
+            context.user_data['editing'] = path
+            context.user_data['editing_name'] = name
+            await query.edit_message_text(
+                f"✏️ *编辑: {name}*\n\n当前值: `{val}`\n\n请输入新值 (发送 /cancel 取消):",
+                parse_mode='Markdown'
+            )
+
+        # ── Array List ──
+        elif data.startswith('al:'):
+            cat_key = data[3:]
+            text, kb = build_array_list(cat_key)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+
+        # ── Array Item Detail ──
+        elif data.startswith('ai:'):
+            parts = data[3:].split(':')
+            cat_key, idx = parts[0], int(parts[1])
+            text, kb = build_array_item(cat_key, idx)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+
+        # ── Array Item Field Edit ──
+        elif data.startswith('ae:'):
+            parts = data[3:].split(':')
+            cat_key, idx, field = parts[0], int(parts[1]), parts[2]
+            cat = CATS[cat_key]
+            arr_path = cat['array'][0]
+            full_path = f"{arr_path}.{idx}.{field}"
+            cfg = load_config()
+            val = get_val(cfg, full_path)
+            # Find field display name
+            name = field
+            for f, n, _ in cat['array'][2]:
+                if f == field:
+                    name = n
+                    break
+            context.user_data['editing'] = full_path
+            context.user_data['editing_name'] = name
+            context.user_data['_arr_cat'] = cat_key
+            context.user_data['_arr_idx'] = idx
+            await query.edit_message_text(
+                f"✏️ *编辑: {name}*\n\n当前值: `{val}`\n\n请输入新值:",
+                parse_mode='Markdown'
+            )
+
+        # ── Array Item Delete ──
+        elif data.startswith('ax:'):
+            parts = data[3:].split(':')
+            cat_key, idx = parts[0], int(parts[1])
+            cfg = load_config()
+            arr_path = CATS[cat_key]['array'][0]
+            items = get_val(cfg, arr_path)
+            if len(items) <= 1:
+                await query.answer("⚠️ 至少保留一条记录", show_alert=True)
+                return
+            removed = items.pop(idx)
+            save_config(cfg)
+            text, kb = build_array_list(cat_key)
+            await query.edit_message_text(text + f"\n\n✅ 已删除 #{idx+1}", reply_markup=kb, parse_mode='Markdown')
+
+        # ── Array Item Add ──
+        elif data.startswith('aa:'):
+            cat_key = data[3:]
+            cfg = load_config()
+            cat = CATS[cat_key]
+            arr_path = cat['array'][0]
+            items = get_val(cfg, arr_path)
+            new_item = dict(items[-1]) if items else {}
+            items.append(new_item)
+            save_config(cfg)
+            text, kb = build_array_list(cat_key)
+            await query.edit_message_text(text + "\n\n✅ 已添加 (复制自最后一条)", reply_markup=kb, parse_mode='Markdown')
+
+        # ── Show Config ──
+        elif data == 'show':
+            text = build_show_config()
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ 返回', callback_data='m')]])
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+
+        # ── Manual Backup ──
+        elif data == 'bak':
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            shutil.copy2(CONFIG_PATH, os.path.join(BACKUP_DIR, f'config_{ts}.yaml'))
+            await query.answer(f"💾 已备份 config_{ts}.yaml", show_alert=True)
+
+        # ── Restore List ──
+        elif data == 'rst':
+            if not os.path.exists(BACKUP_DIR):
+                await query.answer("没有备份", show_alert=True)
+                return
+            backups = sorted(glob.glob(os.path.join(BACKUP_DIR, 'config_*.yaml')), reverse=True)[:5]
+            if not backups:
+                await query.answer("没有备份", show_alert=True)
+                return
+            buttons = []
+            for bp in backups:
+                name = os.path.basename(bp)
+                try:
+                    ts_str = name.replace('config_', '').replace('.yaml', '').split('_pre_')[0]
+                    dt = datetime.strptime(ts_str, '%Y%m%d_%H%M%S')
+                    display = dt.strftime('%m-%d %H:%M:%S')
+                except ValueError:
+                    display = name
+                buttons.append([InlineKeyboardButton(f"📄 {display}", callback_data=f'rc:{name}')])
+            buttons.append([InlineKeyboardButton('⬅️ 取消', callback_data='m')])
+            await query.edit_message_text("选择要恢复的备份：", reply_markup=InlineKeyboardMarkup(buttons))
+
+        # ── Restore Confirm ──
+        elif data.startswith('rc:'):
+            name = data[3:]
+            src = os.path.join(BACKUP_DIR, name)
+            if not os.path.exists(src):
+                await query.answer("备份文件不存在", show_alert=True)
+                return
+            # Save current as pre-restore backup
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            shutil.copy2(CONFIG_PATH, os.path.join(BACKUP_DIR, f'config_{ts}_pre_restore.yaml'))
+            shutil.copy2(src, CONFIG_PATH)
+            text, kb = build_main_menu()
+            await query.edit_message_text(
+                f"✅ 已恢复: {name}\n⚠️ 请重启主程序生效。\n\n{text}",
+                reply_markup=kb, parse_mode='Markdown'
+            )
+
+    except Exception as e:
+        logger.error(f"Callback error: {e}", exc_info=True)
+        try:
+            await query.edit_message_text(f"❌ 操作失败: {e}\n\n/config 返回菜单")
+        except Exception:
+            pass
+
+
+# ── Helpers ──
+
+def _find_cat_for_path(path):
+    """Find which category a field path belongs to."""
+    for key, cat in CATS.items():
+        for p, _, _ in cat.get('fields', []):
+            if p == path:
+                return key
+    return None
+
+
+def _find_field_name(path):
+    """Find display name for a field path."""
+    for cat in CATS.values():
+        for p, n, _ in cat.get('fields', []):
+            if p == path:
+                return n
+    return path.split('.')[-1]
+
+
+# ══════════════════════════════════════════
+#  Message Handler (Text Input for Editing)
+# ══════════════════════════════════════════
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+
+    if 'editing' not in context.user_data:
+        # Not in editing mode, ignore stray messages
+        return
+
+    path = context.user_data.pop('editing')
+    name = context.user_data.pop('editing_name', path)
+    arr_cat = context.user_data.pop('_arr_cat', None)
+    arr_idx = context.user_data.pop('_arr_idx', None)
+
+    vtype = find_field_type(path)
+
+    # Parse & validate
+    try:
+        new_val = parse_value(update.message.text, vtype)
+    except (ValueError, TypeError) as e:
+        await update.message.reply_text(
+            f"❌ 输入无效 (需要 {vtype} 类型)\n\n/config 返回菜单"
+        )
+        return
+
+    # Load → Update → Save
+    try:
+        cfg = load_config()
+        old_val = get_val(cfg, path)
+        set_val(cfg, path, new_val)
+        save_config(cfg)
+    except Exception as e:
+        await update.message.reply_text(f"❌ 保存失败: {e}\n\n/config 返回菜单")
+        return
+
+    await update.message.reply_text(
+        f"✅ *{name}* 已更新\n"
+        f"`{old_val}` → `{new_val}`\n\n"
+        f"⚠️ 请重启主程序生效\n"
+        f"/config 返回菜单",
+        parse_mode='Markdown'
+    )
+
+
+# ══════════════════════════════════════════
+#  Main Entry Point
+# ══════════════════════════════════════════
+
+def main():
+    # Load config bot token
+    if not os.path.exists(BOT_CONFIG):
+        print(f"❌ 未找到: {BOT_CONFIG}")
+        print(f"请创建该文件并填入独立 Bot Token:")
+        print(f'  token: "YOUR_BOT_TOKEN_HERE"')
+        sys.exit(1)
+
+    with open(BOT_CONFIG, 'r', encoding='utf-8') as f:
+        bot_cfg = yaml.safe_load(f)
+
+    token = bot_cfg.get('token', '')
+    if not token:
+        print("❌ config_bot.yaml 中 token 为空，请填入独立 Bot Token")
+        sys.exit(1)
+
+    # Verify main config is readable
+    try:
+        load_config()
+    except Exception as e:
+        print(f"❌ 无法读取主配置文件 {CONFIG_PATH}: {e}")
+        sys.exit(1)
+
+    logger.info(f"Allowed users: {get_allowed_users()}")
+    logger.info(f"Config path: {CONFIG_PATH}")
+
+    app = ApplicationBuilder().token(token).connect_timeout(30).read_timeout(30).build()
+
+    # Register handlers
+    app.add_handler(CommandHandler('start', cmd_help))
+    app.add_handler(CommandHandler('help', cmd_help))
+    app.add_handler(CommandHandler('config', cmd_config))
+    app.add_handler(CommandHandler('show', cmd_show))
+    app.add_handler(CommandHandler('backup', cmd_backup))
+    app.add_handler(CommandHandler('restore', cmd_restore))
+    app.add_handler(CommandHandler('cancel', cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    logger.info("Config Bot starting...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == '__main__':
+    main()

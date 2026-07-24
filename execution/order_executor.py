@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg
+from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg, TagValue
 import math
 
 class OrderExecutor:
@@ -72,6 +72,12 @@ class OrderExecutor:
 
         mid_price = (ticker.bid + ticker.ask) / 2
         spread = ticker.ask - ticker.bid
+        
+        max_spread = self.config['strategy'].get('execution', {}).get('max_bid_ask_spread', 1.50)
+        if spread > max_spread:
+            self.logger.warning(f"Spread too wide ({spread:.2f} > {max_spread:.2f}) for {contract.localSymbol}. Aborting Smart Execution to prevent slippage.")
+            return None
+
         step = max(0.01, round(spread * 0.1, 2))
         
         # Determine Limit Prices for Chasing
@@ -104,6 +110,30 @@ class OrderExecutor:
         # 3. Chasing Logic
         adjustment = -step if action == 'SELL' else step
         return await self._smart_chase(trade, contract, current_price, end_price, adjustment)
+
+    async def execute_spread(self, short_contract, long_contract, quantity):
+        """
+        Executes a Bull Put Spread (Short Put + Long Protection Put).
+        Executes Leg 1 (Short Put) and Leg 2 (Long Protection Put) sequentially
+        to ensure compatibility across all account types and routing.
+        """
+        await self.ib.qualifyContractsAsync(short_contract)
+        await self.ib.qualifyContractsAsync(long_contract)
+
+        self.logger.info(f"Executing Bull Put Spread: Leg 1 SELL {quantity}x {short_contract.localSymbol}, Leg 2 BUY {quantity}x {long_contract.localSymbol}")
+        
+        # Leg 1: Sell Short Put
+        trade_short = await self.place_order(short_contract, 'SELL', quantity)
+        if not trade_short or trade_short.orderStatus.status != 'Filled':
+            self.logger.warning("Short Put leg failed or was not filled. Aborting spread execution.")
+            return trade_short
+
+        # Leg 2: Buy Protection Long Put
+        trade_long = await self.place_order(long_contract, 'BUY', quantity)
+        if not trade_long or trade_long.orderStatus.status != 'Filled':
+            self.logger.warning("Long Put protection leg failed to fill. Short Put is open.")
+        
+        return trade_short
 
     async def execute_roll(self, close_contract, open_contract, quantity, net_credit_target=0.0):
         """
@@ -227,11 +257,11 @@ class OrderExecutor:
                 self.ib.placeOrder(contract, order)
                 current_price = new_price
             else:
-                # Reached limit, but keep waiting? 
-                # Or if we want to ensure fill, maybe we should just wait at limit?
-                # Current logic breaks loop if price doesn't change (reached limit)
-                # But we might want to wait a bit more at the limit price.
-                # For now, let's stick to original behavior: break if limit reached.
-                break 
+                self.logger.debug(f"Reached end price {end_price}, waiting for execution ({i+1}/{attempts})...")
+
+        if not trade.isDone():
+            self.logger.warning(f"Order for {contract.localSymbol} did not fill after {attempts} attempts. Cancelling...")
+            self.ib.cancelOrder(order)
+            await asyncio.sleep(0.5)
 
         return trade

@@ -34,7 +34,9 @@ class RollFinder:
             # For safety, abort roll.
             return None
 
-        self.logger.info(f"Looking for Roll. Cost to Close: {close_cost}. Target Credit: {target_credit}")
+        allow_debit = self.config['strategy']['roll'].get('allow_debit', 0.0)
+        effective_min_credit = target_credit - abs(allow_debit)
+        self.logger.info(f"Looking for Roll. Cost to Close: {close_cost}. Target Credit: {target_credit} (Allow Debit: {allow_debit}, Min Credit: {effective_min_credit:.2f})")
 
         # 2. Iterate through future expirations
         # Strategy for Daily Options (QQQ/SPY):
@@ -133,7 +135,7 @@ class RollFinder:
                 if new_premium and new_premium > 0:
                     net_credit = new_premium - close_cost
                     
-                    if net_credit >= target_credit:
+                    if net_credit >= effective_min_credit:
                         # FOUND ONE! 
                         # Since we iterate days from nearest to furthest, and strikes from highest to lowest,
                         # the first match we find is locally optimal (Nearest date, Highest strike, Good credit).

@@ -21,20 +21,69 @@ class DataFeed:
         self.underlying_contract = Stock(self.underlying_symbol, stock_exchange, self.currency)
         self.vol_contract = Index(self.vol_symbol, 'CBOE', 'USD') # Volatility is typically CBOE/USD
 
+    def _extract_price(self, ticker):
+        """Extracts the best available price from a Ticker object, supporting delayed market data and Index contracts."""
+        if not ticker:
+            return float('nan')
+            
+        # 1. Try standard marketPrice() from ib_insync
+        mp = ticker.marketPrice()
+        if mp == mp and mp > 0:
+            return mp
+
+        # 2. Check bid/ask midpoint (real-time or delayed)
+        bid = ticker.bid if (ticker.bid == ticker.bid and ticker.bid > 0) else getattr(ticker, 'delayedBid', float('nan'))
+        ask = ticker.ask if (ticker.ask == ticker.ask and ticker.ask > 0) else getattr(ticker, 'delayedAsk', float('nan'))
+        if bid == bid and ask == ask and bid > 0 and ask > 0:
+            return round((bid + ask) / 2.0, 2)
+
+        # 3. Check last or delayedLast
+        if ticker.last == ticker.last and ticker.last > 0:
+            return ticker.last
+        delayed_last = getattr(ticker, 'delayedLast', float('nan'))
+        if delayed_last == delayed_last and delayed_last > 0:
+            return delayed_last
+
+        # 4. Check close or delayedClose
+        if ticker.close == ticker.close and ticker.close > 0:
+            return ticker.close
+        delayed_close = getattr(ticker, 'delayedClose', float('nan'))
+        if delayed_close == delayed_close and delayed_close > 0:
+            return delayed_close
+
+        return float('nan')
+
     async def get_market_price(self, contract):
-        """Fetch real-time market price (midpoint) for a contract."""
-        self.ib.qualifyContracts(contract)
+        """Fetch real-time or delayed market price for a contract."""
+        await self.ib.qualifyContractsAsync(contract)
         ticker = self.ib.reqMktData(contract, '', False, False)
         
-        # Simple wait for price
         start_time = datetime.now()
-        while ticker.marketPrice() != ticker.marketPrice(): # NaN check
-             if (datetime.now() - start_time).seconds > 5:
-                 self.logger.warning(f"Timeout waiting for price on {contract.symbol}")
-                 return 0.0
-             await asyncio.sleep(0.1)
-             
-        return ticker.marketPrice()
+        while True:
+            price = self._extract_price(ticker)
+            if price == price and price > 0:
+                return price
+            if (datetime.now() - start_time).seconds > 5:
+                self.logger.warning(f"Timeout waiting for price on {contract.symbol} (secType={contract.secType})")
+                return 0.0
+            await asyncio.sleep(0.1)
+
+    async def get_option_contract_by_strike(self, expiry, strike, right='P'):
+        """Fetches and qualifies a specific option contract by expiry, strike, and right."""
+        opt = Option(
+            symbol=self.underlying_symbol,
+            lastTradeDateOrContractMonth=expiry,
+            strike=strike,
+            right=right,
+            exchange=self.exchange,
+            currency=self.currency
+        )
+        details = await self.ib.reqContractDetailsAsync(opt)
+        if details:
+            contract = details[0].contract
+            contract.exchange = self.exchange
+            return contract
+        return None
 
     async def get_underlying_price(self):
         """Get current price of underlying."""

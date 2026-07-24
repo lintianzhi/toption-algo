@@ -110,5 +110,20 @@ class TestSignalGenerator(unittest.TestCase):
         )
         self.assertIsNone(signal_none)
 
+    def test_entry_signal_protection(self):
+        """Test entry signal includes long_strike when protection is enabled and VXN >= threshold."""
+        self.config['strategy']['entry']['protection'] = {
+            'enabled': True,
+            'vxn_threshold': 20.0,
+            'otm_pct': -0.06
+        }
+        signal_gen = SignalGenerator(self.config)
+        
+        # VXN=25 >= 20. Price=100. Short Strike=99 (-1%), Long Protection Strike=94 (-6%)
+        signal = signal_gen.check_entry_signal(current_price=100, vxn_value=25, existing_positions=[])
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['strike'], 99)
+        self.assertEqual(signal['long_strike'], 94) # round(100 * 0.94)
+
 if __name__ == '__main__':
     unittest.main()

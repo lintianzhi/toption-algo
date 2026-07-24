@@ -249,11 +249,49 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             context.trading_enabled = True
             logger.info("Trading Logic RESUMED via Telegram.")
 
+        async def flatten_logic():
+            if not connector.is_connected():
+                return "❌ IBKR Disconnected"
+            try:
+                # Cancel all pending open orders to prevent double ordering
+                open_orders = await connector.ib.reqOpenOrdersAsync()
+                for trade in open_orders:
+                    connector.ib.cancelOrder(trade.order)
+                if open_orders:
+                    await asyncio.sleep(0.5)
+
+                positions = await connector.ib.reqPositionsAsync()
+            except Exception as e:
+                return f"❌ Error preparing flatten: {e}"
+
+            active_options = [p for p in positions if p.position != 0 and p.contract and p.contract.secType == 'OPT']
+            if not active_options:
+                return "No open option positions to flatten."
+
+            from ib_insync import MarketOrder
+            closed_summary = []
+            for p in active_options:
+                action = 'BUY' if p.position < 0 else 'SELL'
+                qty = int(abs(p.position))
+                try:
+                    contract = p.contract
+                    contract.exchange = 'SMART'
+                    order = MarketOrder(action, qty)
+                    account_id = config.get('account', {}).get('id', '')
+                    if account_id:
+                        order.account = account_id
+                    trade = connector.ib.placeOrder(contract, order)
+                    closed_summary.append(f"⚡ FLATTEN MKT: {contract.localSymbol} {action} {qty}")
+                except Exception as e:
+                    closed_summary.append(f"{p.contract.localSymbol}: Error {e}")
+            return "\n".join(closed_summary)
+
         # Bind callbacks to the long-running bot
         bot.get_health_callback = get_health
         bot.get_positions_callback = get_positions
         bot.stop_logic_callback = stop_logic
         bot.resume_logic_callback = resume_logic
+        bot.flatten_logic_callback = flatten_logic
         
         # await bot.send_message("🤖 System Session Starting...", level='INFO')
 
@@ -604,6 +642,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             # --- Roll Evaluation ---
             forced_rolls = {}
             roll_config = config['strategy'].get('roll', {})
+            assignment_config = config['strategy'].get('assignment', {})
+            always_roll_dte = assignment_config.get('always_roll_within_dte', 7)
+
             if roll_config.get('enabled', True):
                 roll_trigger = roll_config.get('trigger_itm_pct', 0.01)
                 roll_triggered_positions = []
@@ -616,22 +657,39 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                             fc_qty = forced_0dte_closes.get(p_data['contract'].conId, 0)
                             available_qty = pos_qty - fc_qty
                             if available_qty > 0:
-                                roll_triggered_positions.append((p_data, available_qty))
+                                dte = 999
+                                try:
+                                    expiry_dt = datetime.strptime(p_data['expiry'], '%Y%m%d').date()
+                                    current_date = market_clock.get_current_time().date()
+                                    dte = (expiry_dt - current_date).days
+                                except Exception:
+                                    pass
+                                roll_triggered_positions.append((p_data, available_qty, dte))
                 
                 if roll_triggered_positions:
-                    total_roll_triggered_qty = sum(q for p_data, q in roll_triggered_positions)
                     capacity = max(0, max_held_stock_lots - current_stock_lots)
-                    excess_to_roll = total_roll_triggered_qty - capacity
+                    normal_roll_candidates = []
                     
-                    if excess_to_roll > 0:
-                        roll_triggered_sorted = sorted(roll_triggered_positions, key=lambda item: item[0]['marketPrice'])
-                        remaining_excess = excess_to_roll
-                        for p_data, q in roll_triggered_sorted:
-                            if remaining_excess <= 0:
-                                break
-                            roll_qty = min(q, remaining_excess)
-                            forced_rolls[p_data['contract'].conId] = roll_qty
-                            remaining_excess -= roll_qty
+                    for p_data, q, dte in roll_triggered_positions:
+                        if dte <= always_roll_dte:
+                            forced_rolls[p_data['contract'].conId] = q
+                        else:
+                            normal_roll_candidates.append((p_data, q))
+                    
+                    if normal_roll_candidates:
+                        total_normal_qty = sum(q for p_data, q in normal_roll_candidates)
+                        excess_to_roll = total_normal_qty - capacity
+                        
+                        if excess_to_roll > 0:
+                            normal_sorted = sorted(normal_roll_candidates, key=lambda item: item[0]['marketPrice'])
+                            remaining_excess = excess_to_roll
+                            for p_data, q in normal_sorted:
+                                if remaining_excess <= 0:
+                                    break
+                                roll_qty = min(q, remaining_excess)
+                                current_forced = forced_rolls.get(p_data['contract'].conId, 0)
+                                forced_rolls[p_data['contract'].conId] = current_forced + roll_qty
+                                remaining_excess -= roll_qty
 
             # 5. Check Exit/Roll Signals
             for p_data in resolved_positions:
@@ -821,7 +879,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                             best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
                             
-                            msg = f"📉 DIP SELL: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike}, DTE {target_dte}, Drop {drop_pct:.2f}%)"
+                            long_strike = dip_signal.get('long_strike')
+                            long_contract = None
+                            if long_strike:
+                                long_contract = await feed.get_option_contract_by_strike(best_contract.lastTradeDateOrContractMonth, long_strike, right='P')
+
+                            if long_contract:
+                                msg = f"📉 DIP SELL (Spread): Sell {qty}x Bull Put Spread ({best_contract.localSymbol} / {long_contract.localSymbol}, Drop {drop_pct:.2f}%)"
+                            else:
+                                msg = f"📉 DIP SELL: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike}, DTE {target_dte}, Drop {drop_pct:.2f}%)"
+                            
                             logger.info(msg)
                             if bot: await bot.send_message(msg, level='INFO')
                             
@@ -844,19 +911,24 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                             # Execute
                             trace_id = str(uuid.uuid4())
-                            trade = await executor.place_order(best_contract, 'SELL', qty)
+                            if long_contract:
+                                trade = await executor.execute_spread(best_contract, long_contract, qty)
+                                symbol_desc = f"{best_contract.localSymbol}/{long_contract.localSymbol}"
+                            else:
+                                trade = await executor.place_order(best_contract, 'SELL', qty)
+                                symbol_desc = best_contract.localSymbol
                             
                             if trade:
                                 # Mark as triggered IMMEDIATELY
                                 dip_state['triggered'].add(idx)
                                 
                                 audit_logger.log_trade(
-                                    'OPEN_DIP', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                                    'OPEN_DIP', symbol_desc, qty, trade.order.lmtPrice,
                                     dip_signal['reason'], dip_signal.get('context'), trace_id=trace_id
                                 )
                                 audit_logger.log_execution(trace_id, trade)
                             else:
-                                if bot: await bot.send_message(f"Dip Sell Order Failed for {best_contract.localSymbol}", level='ALERT')
+                                if bot: await bot.send_message(f"Dip Sell Order Failed for {symbol_desc}", level='ALERT')
 
             # 7. Check Entry Signal (Only if Market Active)
             if is_market_active and market_clock.can_trade_entry():
@@ -899,7 +971,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                     best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
                     
-                    msg = f"Opening Entry: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike})"
+                    long_strike = entry_signal.get('long_strike')
+                    long_contract = None
+                    if long_strike:
+                        long_contract = await feed.get_option_contract_by_strike(best_contract.lastTradeDateOrContractMonth, long_strike, right='P')
+
+                    if long_contract:
+                        msg = f"Opening Entry (Spread): Sell {qty}x Bull Put Spread ({best_contract.localSymbol} / {long_contract.localSymbol})"
+                    else:
+                        msg = f"Opening Entry: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike})"
+                    
                     logger.info(msg)
                     if bot: await bot.send_message(msg, level='INFO')
                     
@@ -914,11 +995,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                          continue
                     
                     trace_id = str(uuid.uuid4())
-                    trade = await executor.place_order(best_contract, 'SELL', qty)
+                    if long_contract:
+                        trade = await executor.execute_spread(best_contract, long_contract, qty)
+                        symbol_desc = f"{best_contract.localSymbol}/{long_contract.localSymbol}"
+                    else:
+                        trade = await executor.place_order(best_contract, 'SELL', qty)
+                        symbol_desc = best_contract.localSymbol
                     
                     if trade:
                         audit_logger.log_trade(
-                            'OPEN', best_contract.localSymbol, qty, trade.order.lmtPrice,
+                            'OPEN', symbol_desc, qty, trade.order.lmtPrice,
                             entry_signal['reason'], entry_signal.get('context'), trace_id=trace_id
                         )
                         audit_logger.log_execution(trace_id, trade)

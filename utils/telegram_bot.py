@@ -19,6 +19,7 @@ class TelegramBot:
         self.get_positions_callback = None   # async () -> str
         self.stop_logic_callback = None      # async () -> void
         self.resume_logic_callback = None    # async () -> void
+        self.flatten_logic_callback = None   # async () -> str
 
     async def _error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Log the error and send a telegram message to notify the developer."""
@@ -47,7 +48,9 @@ class TelegramBot:
             self.application.add_handler(CommandHandler("health", self._cmd_health))
             self.application.add_handler(CommandHandler("positions", self._cmd_positions))
             self.application.add_handler(CommandHandler("stop", self._cmd_stop))
+            self.application.add_handler(CommandHandler("pause", self._cmd_stop))
             self.application.add_handler(CommandHandler("resume", self._cmd_resume))
+            self.application.add_handler(CommandHandler("flatten", self._cmd_flatten))
             
             # Only initialize once
             await self.application.initialize()
@@ -140,8 +143,9 @@ class TelegramBot:
         help_text = (
             "/health - Check system status\n"
             "/positions - View current positions\n"
-            "/stop - EMERGENCY STOP logic\n"
-            "/resume - Resume logic\n"
+            "/pause or /stop - Pause trading logic\n"
+            "/resume - Resume trading logic\n"
+            "/flatten - Emergency close all open options positions\n"
         )
         await update.message.reply_text(help_text)
 
@@ -174,7 +178,7 @@ class TelegramBot:
         if not await self._check_auth(update): return
         if self.stop_logic_callback:
             await self.stop_logic_callback()
-            await update.message.reply_text("🛑 TRADING LOGIC STOPPED.")
+            await update.message.reply_text("🛑 TRADING LOGIC STOPPED / PAUSED.")
         else:
             await update.message.reply_text("Stop command not linked.")
 
@@ -185,3 +189,15 @@ class TelegramBot:
             await update.message.reply_text("▶️ Trading logic RESUMED.")
         else:
             await update.message.reply_text("Resume command not linked.")
+
+    async def _cmd_flatten(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self._check_auth(update): return
+        if self.flatten_logic_callback:
+            await update.message.reply_text("🚨 Executing EMERGENCY FLATTEN (closing options positions)...")
+            try:
+                res = await self.flatten_logic_callback()
+                await update.message.reply_text(f"✅ Flatten Result:\n{res}")
+            except Exception as e:
+                await update.message.reply_text(f"❌ Flatten Error: {e}")
+        else:
+            await update.message.reply_text("Flatten command not linked.")
