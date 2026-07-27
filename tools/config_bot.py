@@ -120,6 +120,7 @@ CATS = {
         'fields': [
             ('strategy.roll.enabled',          '启用移仓',       'bool'),
             ('strategy.roll.trigger_itm_pct',  'ITM 触发%',     'float'),
+            ('strategy.roll.max_itm_pct',      'Roll允许ITM%',  'float'),
             ('strategy.roll.max_days_out',     '最远天数',       'int'),
             ('strategy.roll.target_credit',    '目标净权利金',   'float'),
             ('strategy.roll.allow_debit',      '最大净支出',     'float'),

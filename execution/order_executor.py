@@ -170,6 +170,8 @@ class OrderExecutor:
                     break
             await asyncio.sleep(0.1)
 
+        allow_debit = abs(self.config['strategy'].get('roll', {}).get('allow_debit', 0.0))
+
         # Pricing Logic
         if ticker.bid == ticker.bid and ticker.ask == ticker.ask and ticker.ask > ticker.bid:
             mid_price = round((ticker.bid + ticker.ask) / 2.0, 2)
@@ -177,9 +179,9 @@ class OrderExecutor:
             # Start slightly better than mid price (lower price for BUY order)
             start_price = round(mid_price - (spread * 0.2), 2)
             
-            # The worst price we are willing to accept (Floor)
-            max_willing_to_pay = -1 * abs(net_credit_target)
-            # Chase up to the Ask, but no worse than our target
+            # Allow slippage up to allow_debit from mid_price during smart chase
+            max_willing_to_pay = round(mid_price + allow_debit, 2)
+            # Chase up to the Ask, but no worse than our maximum allowed slippage
             end_price = round(min(ticker.ask, max_willing_to_pay), 2)
             
             step = max(0.01, round(spread * 0.1, 2))
@@ -198,21 +200,20 @@ class OrderExecutor:
                 mid_price = round((synthetic_bid + synthetic_ask) / 2.0, 2)
                 spread = synthetic_ask - synthetic_bid
                 start_price = round(mid_price - (spread * 0.2), 2)
-                max_willing_to_pay = -1 * abs(net_credit_target)
+                max_willing_to_pay = round(mid_price + allow_debit, 2)
                 end_price = round(min(synthetic_ask, max_willing_to_pay), 2)
                 step = max(0.01, round(spread * 0.1, 2))
                 self.logger.info(f"Synthetic pricing success: Ask={synthetic_ask}, Bid={synthetic_bid}")
             else:
                 self.logger.error("Could not price synthetically. Using static fallback.")
-                start_credit = net_credit_target + 0.15 
-                start_price = -1 * abs(start_credit) # e.g. -0.15
-                end_price = -1 * abs(net_credit_target) # e.g. 0.00
+                start_price = -0.10
+                end_price = round(allow_debit, 2)
                 step = 0.05
             
         if start_price > end_price:
             start_price = end_price
         
-        self.logger.info(f"SmartRoll: Start Price {start_price} -> End {end_price} (Step {step})")
+        self.logger.info(f"SmartRoll: Start Price {start_price} -> End {end_price} (Step {step}, Max Slippage Allowed: {allow_debit})")
         
         current_price = start_price
         order = LimitOrder('BUY', quantity, current_price)

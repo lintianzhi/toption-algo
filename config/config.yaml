@@ -72,9 +72,10 @@ strategy:
   roll:
     enabled: true
     trigger_itm_pct: 0.01
+    max_itm_pct: 0.005
     max_days_out: 30
     target_credit: 0.0
-    allow_debit: 0.25
+    allow_debit: 0.9
   close:
     take_profit:
       enabled: false

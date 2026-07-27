@@ -75,27 +75,54 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         def side_effect_reqMktData(contract, *args):
             ticker = MagicMock()
             if contract == current_contract:
-                ticker.ask = 1.00
+                ticker.bid = 0.95
+                ticker.ask = 1.05  # mid = 1.00
                 return ticker
             
             strike = getattr(contract, 'strike', 0)
             if strike == 97:
-                ticker.bid = 1.20
+                ticker.bid = 1.15
+                ticker.ask = 1.25  # mid = 1.20, net = 1.20 - 1.00 = +0.20
             elif strike == 98:
-                ticker.bid = 0.80
+                ticker.bid = 0.75
+                ticker.ask = 0.85  # mid = 0.80, net = 0.80 - 1.00 = -0.20
             else:
                 ticker.bid = 0.0
+                ticker.ask = 0.0
             return ticker
         
         self.mock_feed.ib.reqMktData.side_effect = side_effect_reqMktData
  
         # Run Test
-        result_contract = await self.roll_finder.find_best_roll(current_contract, current_price=98)
+        result = await self.roll_finder.find_best_roll(current_contract, current_price=98)
         
-        self.assertIsNotNone(result_contract)
+        self.assertIsNotNone(result['candidate'])
         # We expect strike 97 because strike 98 (highest / checked first) does not yield net credit,
         # while strike 97 does.
-        self.assertEqual(result_contract.strike, 97)
+        self.assertEqual(result['candidate'].strike, 97)
+
+    def test_format_report_with_diagnostics(self):
+        result = {
+            'candidate': None,
+            'close_cost': 22.18,
+            'close_bid': 21.96,
+            'close_ask': 22.39,
+            'min_credit': -0.25,
+            'spot': 683.83,
+            'checked': [],
+            'diagnostics': [
+                "┌ 07/28: ⚠️ 该日期无可用的有效到期链 (查无对应合约或未交易)",
+                "┌ 07/29: 共拉取 10 个期权但全超出可滚动行权范围 [需 547.1 ~ 690.7]"
+            ],
+            'dates_scanned': 3,
+            'error': None
+        }
+        text, parse_mode = self.roll_finder.format_report(result, "QQQ 260727P00701000")
+        self.assertEqual(parse_mode, 'HTML')
+        self.assertIn("QQQ 260727P00701000", text)
+        self.assertIn("<blockquote expandable>", text)
+        self.assertIn("⚠️ 该日期无可用的有效到期链", text)
 
 if __name__ == '__main__':
     unittest.main()
+

@@ -762,7 +762,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         currency=contract.currency
                     )
                     clean_contract.conId = contract.conId
-                    clean_contract.exchange = 'SMART' 
+                    clean_contract.exchange = 'SMART'
+                    clean_contract.tradingClass = getattr(contract, 'tradingClass', '')
+                    clean_contract.localSymbol = getattr(contract, 'localSymbol', '') or f"{contract.symbol} {contract.lastTradeDateOrContractMonth} {contract.strike}{contract.right}"
                     
                     trace_id = str(uuid.uuid4())
                     
@@ -800,50 +802,66 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     
                     elif signal['action'] == 'ROLL':
                         logger.info("Executing ROLL logic...")
-                        roll_candidate = await roll_finder.find_best_roll(clean_contract, underlying_price)
+                        exclude_con_ids = set()
                         
-                        if roll_candidate:
-                            if not await verify_position(clean_contract.conId, qty): continue
-
-                            msg = f"Rolling {clean_contract.localSymbol} -> {roll_candidate.localSymbol}"
-                            logger.info(msg)
-                            if bot: await bot.send_message(msg, level='INFO')
+                        while True:
+                            roll_result = await roll_finder.find_best_roll(clean_contract, underlying_price, exclude_con_ids=exclude_con_ids)
+                            roll_candidate = roll_result['candidate']
                             
-                            trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty, net_credit_target=0.0)
+                            # Send diagnostic report to Telegram (single HTML message with expandable blockquote)
+                            report_text, report_parse_mode = RollFinder.format_report(roll_result, clean_contract.localSymbol)
+                            logger.info(f"Roll Report:\n{report_text}")
+                            if bot: await bot.send_message(report_text, level='INFO', parse_mode=report_parse_mode)
                             
-                            if trade_roll:
-                                old_exit_price = pos_data['marketPrice']
-                                pnl = (avg_price - old_exit_price) * qty * multiplier
-                                msg_pnl = f"📊 Roll Report (Old): Cost {avg_price:.2f} | Mkt {old_exit_price:.2f} | PnL {pnl:+.2f}"
-                                logger.info(msg_pnl)
-                                if bot: await bot.send_message(msg_pnl, level='INFO')
+                            if roll_candidate:
+                                if not await verify_position(clean_contract.conId, qty): break
 
-                            audit_logger.log_trade(
-                                'ROLL_COMBO', f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", qty, 
-                                trade_roll.order.lmtPrice if trade_roll else 0, signal['reason'], signal.get('context'), trace_id=trace_id
-                            )
-                            if trade_roll: 
-                                audit_logger.log_execution(trace_id, trade_roll)
+                                msg = f"Rolling {clean_contract.localSymbol} -> {roll_candidate.localSymbol}"
+                                logger.info(msg)
+                                if bot: await bot.send_message(msg, level='INFO')
+                                
+                                trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty)
+                                
+                                is_filled = trade_roll and trade_roll.orderStatus.status == 'Filled'
+                                audit_logger.log_trade(
+                                    'ROLL_COMBO', f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", qty, 
+                                    trade_roll.order.lmtPrice if trade_roll else 0, signal['reason'], signal.get('context'), trace_id=trace_id
+                                )
+                                
+                                if is_filled:
+                                    # Use close_cost from roll search (actual market mid) for accurate PnL
+                                    old_exit_price = roll_result.get('close_cost') or pos_data['marketPrice']
+                                    pnl = (avg_price - old_exit_price) * qty * multiplier
+                                    msg_pnl = f"📊 Roll PnL (Old Leg): Sold {avg_price:.2f} | BuyBack Mid {old_exit_price:.2f} | PnL {pnl:+.2f}"
+                                    logger.info(msg_pnl)
+                                    if bot: await bot.send_message(msg_pnl, level='INFO')
+                                    audit_logger.log_execution(trace_id, trade_roll)
+                                    break  # Success! Exit retry loop
+                                else:
+                                    msg_fail = f"⚠️ Roll 追单未成交被撤单 ({roll_candidate.localSymbol})，排除该合约，继续寻找下一个备选标的..."
+                                    logger.warning(msg_fail)
+                                    if bot: await bot.send_message(msg_fail, level='ALERT')
+                                    if roll_candidate.conId:
+                                        exclude_con_ids.add(roll_candidate.conId)
+                                    exclude_con_ids.add(roll_candidate.localSymbol)
                             else:
-                                if bot: await bot.send_message("Roll Order Failed.", level='ALERT')
-
-                        else:
-                             msg = f"Roll Failed: No candidate found for {clean_contract.localSymbol}. Closing position to mitigate risk."
-                             logger.warning(msg)
-                             if bot: await bot.send_message(msg, level='ALERT')
-                             
-                             # Fallback to CLOSE
-                             trade = await executor.place_order(clean_contract, 'BUY', qty)
-                             
-                             audit_logger.log_trade(
-                                 'CLOSE_FORCE', clean_contract.localSymbol, qty, 
-                                 trade.order.lmtPrice if trade else 0,
-                                 "Roll Failed - Forced Close", 
-                                 signal.get('context'), 
-                                 trace_id=trace_id
-                             )
-                             if trade: 
-                                 audit_logger.log_execution(trace_id, trade)
+                                msg = f"Roll Failed: No (more) valid roll candidates found for {clean_contract.localSymbol}. Closing position to mitigate risk."
+                                logger.warning(msg)
+                                if bot: await bot.send_message(msg, level='ALERT')
+                                
+                                # Fallback to CLOSE
+                                trade = await executor.place_order(clean_contract, 'BUY', qty)
+                                
+                                audit_logger.log_trade(
+                                    'CLOSE_FORCE', clean_contract.localSymbol, qty, 
+                                    trade.order.lmtPrice if trade else 0,
+                                    "Roll Failed - Forced Close", 
+                                    signal.get('context'), 
+                                    trace_id=trace_id
+                                )
+                                if trade: 
+                                    audit_logger.log_execution(trace_id, trade)
+                                break
 
             # 6. Check DIP SELL PUT Signal
             dip_config = config['strategy'].get('dip_sell_put', {})

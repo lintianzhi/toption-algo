@@ -104,7 +104,7 @@ class TelegramBot:
             return False
         return True
 
-    async def send_message(self, text, level='INFO'):
+    async def send_message(self, text, level='INFO', parse_mode=None):
         """Sends a message to all allowed users."""
         if not self.running or not self.application:
             return
@@ -122,7 +122,9 @@ class TelegramBot:
         # Broadcast to all allowed users
         for user_id in self.allowed_users:
             try:
-                await self.application.bot.send_message(chat_id=user_id, text=formatted_text)
+                await self.application.bot.send_message(
+                    chat_id=user_id, text=formatted_text, parse_mode=parse_mode
+                )
             except Exception as e:
                 logger.error(f"Failed to send Telegram message to {user_id}: {e}")
 

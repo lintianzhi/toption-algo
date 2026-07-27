@@ -8,139 +8,254 @@ class RollFinder:
         self.config = config
         self.logger = logging.getLogger(__name__)
 
-    async def find_best_roll(self, current_contract, current_price, target_credit=0.0):
+    async def find_best_roll(self, current_contract, current_price, target_credit=None, exclude_con_ids=None):
         """
-        Finds the best contract to roll into.
-        Criteria:
-        1. Expiration: Further out (e.g. +7 days to +30 days).
-        2. Strike: Lower or equal to current strike.
-        3. Premium: New Premium >= Current Cost + Target Credit.
+        Finds the best contract to roll into using MID prices for comparison.
+        Uses target_credit as the minimum net credit filter (positive=credit required, negative=loss tolerated).
+        Supports excluding previously failed contracts via exclude_con_ids.
+        Returns a result dict with full diagnostic info.
         """
+        if exclude_con_ids is None:
+            exclude_con_ids = set()
+
+        result = {
+            'candidate': None,
+            'close_cost': None,
+            'close_bid': None,
+            'close_ask': None,
+            'min_credit': 0.0,
+            'spot': current_price,
+            'checked': [],
+            'diagnostics': [],
+            'dates_scanned': 0,
+            'error': None,
+        }
+
         # 1. Get cost to close current position
-        # We need Ask price to Buy to Close
         ticker = self.feed.ib.reqMktData(current_contract, '', False, False)
         start_time = datetime.now()
-        while ticker.ask != ticker.ask: # Wait for data (NaN check)
+        while ticker.ask != ticker.ask: # Wait for ask (NaN check)
             if (datetime.now() - start_time).seconds > 5:
                 self.logger.warning(f"Timeout waiting for price on {current_contract.localSymbol}")
-                return None
+                result['error'] = 'Timeout getting close cost (5s)'
+                return result
             await asyncio.sleep(0.1)
         
-        close_cost = ticker.ask
+        close_ask = ticker.ask
+        close_bid = ticker.bid if ticker.bid == ticker.bid else close_ask  # fallback if bid is NaN
+        close_mid = round((close_bid + close_ask) / 2, 2)
         
-        if close_cost <= 0:
-            self.logger.warning(f"Invalid close cost for {current_contract.localSymbol}: {close_cost}")
-            # If market data is bad, maybe assume mid or last?
-            # For safety, abort roll.
-            return None
+        if close_mid <= 0:
+            self.logger.warning(f"Invalid close cost for {current_contract.localSymbol}: mid={close_mid}")
+            result['error'] = f'Invalid close cost: bid={close_bid} ask={close_ask}'
+            return result
 
-        allow_debit = self.config['strategy']['roll'].get('allow_debit', 0.0)
-        effective_min_credit = target_credit - abs(allow_debit)
-        self.logger.info(f"Looking for Roll. Cost to Close: {close_cost}. Target Credit: {target_credit} (Allow Debit: {allow_debit}, Min Credit: {effective_min_credit:.2f})")
+        if target_credit is None:
+            target_credit = self.config['strategy'].get('roll', {}).get('target_credit', 0.0)
+        effective_min_credit = target_credit
+        
+        result['close_cost'] = close_mid
+        result['close_bid'] = close_bid
+        result['close_ask'] = close_ask
+        result['min_credit'] = effective_min_credit
+        
+        self.logger.info(f"Looking for Roll. Close Mid: {close_mid} (Bid:{close_bid}/Ask:{close_ask}). Target Credit Threshold: {effective_min_credit:.2f}")
 
         # 2. Iterate through future expirations
-        # Strategy for Daily Options (QQQ/SPY):
-        # Scan DAY BY DAY from current expiry + 1 day up to max_days_out.
-        # We want the NEAREST valid roll that gives credit.
-        
         try:
             current_expiry = datetime.strptime(current_contract.lastTradeDateOrContractMonth, '%Y%m%d')
         except ValueError:
              self.logger.error(f"Invalid expiry format: {current_contract.lastTradeDateOrContractMonth}")
-             return None
+             result['error'] = f'Invalid expiry: {current_contract.lastTradeDateOrContractMonth}'
+             return result
 
         max_days = self.config['strategy']['roll']['max_days_out']
         
         today = datetime.now().date()
         
-        # Calculate search window
-        # Start: max(tomorrow, current_expiry + 1)
-        # End: today + 30
-        
         start_date = max(today + timedelta(days=1), current_expiry.date() + timedelta(days=1))
         end_date = today + timedelta(days=max_days)
         
-        # Calculate days count for loop
         days_to_scan = (end_date - start_date).days
         
         if days_to_scan <= 0:
             self.logger.warning(f"Roll window exhausted. Current expiry {current_expiry.date()} is beyond max horizon {end_date}.")
-            return None
+            result['error'] = f'Search window exhausted ({current_expiry.date()} beyond {end_date})'
+            return result
         
-        candidates = []
+        max_itm_pct = self.config['strategy']['roll'].get('max_itm_pct', 0.0)
         
         # Scan loop
-        for i in range(days_to_scan + 1): # +1 to include end_date
+        for i in range(days_to_scan + 1):
             target_date = start_date + timedelta(days=i)
             
-            # Optimization: Skip Weekends (Saturday=5, Sunday=6)
-            # IBKR will return Error 200 for these anyway, so save the network call and log noise.
             if target_date.weekday() >= 5:
                 continue
                 
             target_str = target_date.strftime('%Y%m%d')
+            result['dates_scanned'] += 1
             
-            # Fetch ALL puts for this date directly (Wildcard)
-            # This avoids "missing chain" issues for Dailies.
-            
-            from ib_insync import Option # Ensure Option is imported locally or globally
+            from ib_insync import Option
             wildcard = Option(self.feed.underlying_symbol, target_str, 0, 'P', self.config['symbol']['exchange'])
             details = await self.feed.ib.reqContractDetailsAsync(wildcard)
             
+            date_label = f"{target_str[4:6]}/{target_str[6:8]}"
             if not details:
-                continue # No options for this date (e.g. weekend/holiday)
+                result['diagnostics'].append(f"┌ {date_label}: ⚠️ 该日期无可用的有效到期链 (查无对应合约或未交易)")
+                continue
                 
-            # Filter contracts for this date
-            # Strategy: STRICTLY target ATM or OTM Puts relative to SPOT PRICE.
-            # We must NOT roll into a new ITM position. The goal is to reduce risk.
-            # So Candidate Strike <= Current Spot Price.
-            
-            # Candidates: Strikes <= Current Spot Price (OTM Puts)
-            # And definitely <= Current Strike (Rolling down or same)
+            max_allowed_strike = current_price * (1 + max_itm_pct)
             
             daily_candidates = []
-            # Max allowable strike is the current Spot Price (ATM) or Current Strike, whichever is lower?
-            # Actually, if we are deep ITM, we WANT to roll down to Spot.
-            # So max strike is Spot Price.
-            # But we also shouldn't roll UP if we were already OTM (unlikely for a roll logic).
-            # Let's just say: Strike <= Spot Price.
-            
-            max_allowed_strike = current_price # Strict ATM/OTM cap
-            
             for d in details:
                 c = d.contract
-                # Filter: Strike must be OTM (<= Spot) AND reasonable (> 80% spot)
                 if c.strike <= max_allowed_strike and c.strike > current_price * 0.8:
                     daily_candidates.append(c)
             
-            # Sort descending: Highest Strike (Closest to ATM) first.
-            # This maximizes Premium. We want the highest strike that is still OTM/ATM.
+            if not daily_candidates:
+                result['diagnostics'].append(f"┌ {date_label}: 共拉取 {len(details)} 个期权但全超出可滚动行权范围 [需 {current_price * 0.8:.1f} ~ {max_allowed_strike:.1f}]")
+                continue
+
             daily_candidates.sort(key=lambda x: x.strike, reverse=True)
             
-            # Check top 10 strikes
             for cand in daily_candidates[:10]:
-                # Qualify/Fix Exchange
                 cand.exchange = self.config['symbol']['exchange']
                 
-                # Get Market Data
+                is_excluded = (cand.conId and cand.conId in exclude_con_ids) or cand.localSymbol in exclude_con_ids
+                
                 cand_ticker = self.feed.ib.reqMktData(cand, '', False, False)
                 
                 w_start = datetime.now()
                 while cand_ticker.bid != cand_ticker.bid:
-                        if (datetime.now() - w_start).seconds > 1: # Fast timeout for scanning
+                        if (datetime.now() - w_start).seconds > 3:
                             break
                         await asyncio.sleep(0.1)
                 
-                new_premium = cand_ticker.bid
-                if new_premium and new_premium > 0:
-                    net_credit = new_premium - close_cost
+                cand_bid = cand_ticker.bid if cand_ticker.bid == cand_ticker.bid and cand_ticker.bid > 0 else None
+                cand_ask = cand_ticker.ask if cand_ticker.ask == cand_ticker.ask and cand_ticker.ask > 0 else None
+                
+                entry = {
+                    'symbol': cand.localSymbol,
+                    'expiry': target_str,
+                    'strike': cand.strike,
+                    'bid': cand_bid,
+                    'ask': cand_ask,
+                    'mid': None,
+                    'net_credit': None,
+                    'status': 'NO_DATA',
+                }
+                
+                # Calculate mid price
+                if cand_bid is not None:
+                    if cand_ask is not None:
+                        entry['mid'] = round((cand_bid + cand_ask) / 2, 2)
+                    else:
+                        entry['mid'] = cand_bid  # fallback to bid if ask unavailable
                     
-                    if net_credit >= effective_min_credit:
-                        # FOUND ONE! 
-                        # Since we iterate days from nearest to furthest, and strikes from highest to lowest,
-                        # the first match we find is locally optimal (Nearest date, Highest strike, Good credit).
-                        self.logger.info(f"Found Roll Candidate: {cand.localSymbol} (Date: {target_str}, Credit: {net_credit:.2f})")
-                        return cand
+                    net_credit = entry['mid'] - close_mid
+                    entry['net_credit'] = round(net_credit, 2)
+                    
+                    if is_excluded:
+                        entry['status'] = 'EXCLUDED'
+                    elif net_credit >= effective_min_credit:
+                        entry['status'] = 'SELECTED'
+                        result['checked'].append(entry)
+                        result['candidate'] = cand
+                        self.logger.info(f"Found Roll Candidate: {cand.localSymbol} (Mid: {entry['mid']}, Credit: {net_credit:.2f})")
+                        return result
+                    else:
+                        entry['status'] = 'REJECTED'
+                
+                result['checked'].append(entry)
         
-        self.logger.warning("No suitable roll candidate found in next 30 days.")
-        return None
+        self.logger.warning("No suitable roll candidate found.")
+        return result
+
+    @staticmethod
+    def format_report(result, source_symbol):
+        """
+        Format roll search result as a single HTML message with expandable blockquote.
+        Returns (message_text, parse_mode).
+        """
+        found = result['candidate'] is not None
+        icon = '✅' if found else '❌'
+        
+        lines = [f"🔄 <b>Roll Search: {source_symbol}</b> → {icon}"]
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+
+        if result['error']:
+            lines.append(f"⚠️ Error: {result['error']}")
+            return '\n'.join(lines), 'HTML'
+
+        # Parameters
+        lines.append(f"Spot: ${result['spot']:.2f}")
+        close_detail = f"${result['close_cost']:.2f}"
+        if result['close_bid'] is not None and result['close_ask'] is not None:
+            close_detail += f" ({result['close_bid']:.2f}/{result['close_ask']:.2f})"
+        lines.append(f"Close Mid: {close_detail}")
+        lines.append(f"Threshold: ≥ ${result['min_credit']:.2f}")
+        lines.append(f"Dates: {result['dates_scanned']}  |  Price: Mid")
+
+        checked = result['checked']
+        diagnostics = result.get('diagnostics', [])
+        if not checked:
+            if diagnostics:
+                diag_lines = ["⚠️ <b>本次扫描区间未筛出候选期权 (详细排归原因为下)</b>:"]
+                for d in diagnostics:
+                    diag_lines.append(f"│ {d}")
+                blockquote_content = '\n'.join(diag_lines)
+                lines.append(f"\n<blockquote expandable>{blockquote_content}</blockquote>")
+            else:
+                lines.append("\n⚠️ No candidates in strike range")
+            return '\n'.join(lines), 'HTML'
+
+        # Build candidate lines grouped by date (inside expandable blockquote)
+        cand_lines = [f"📊 <b>Candidates ({len(checked)})</b>:"]
+        
+        current_date = None
+        for entry in checked:
+            exp = entry['expiry']
+            if exp != current_date:
+                current_date = exp
+                date_label = f"{exp[4:6]}/{exp[6:8]}"
+                cand_lines.append(f"┌ {date_label}:")
+            
+            strike = f"{entry['strike']:.0f}P"
+            if entry['mid'] is not None:
+                credit = entry['net_credit']
+                credit_str = f"+{credit:.2f}" if credit >= 0 else f"{credit:.2f}"
+                spread = ""
+                if entry['bid'] is not None and entry['ask'] is not None:
+                    spread = f" ({entry['bid']:.2f}/{entry['ask']:.2f})"
+                if entry['status'] == 'SELECTED':
+                    cand_lines.append(f"│ {strike:>6}  Mid ${entry['mid']:.2f}{spread} → {credit_str} ✅")
+                elif entry['status'] == 'EXCLUDED':
+                    cand_lines.append(f"│ {strike:>6}  Mid ${entry['mid']:.2f}{spread} → {credit_str} 🚫 Excluded")
+                else:
+                    cand_lines.append(f"│ {strike:>6}  Mid ${entry['mid']:.2f}{spread} → {credit_str} ❌")
+            else:
+                cand_lines.append(f"│ {strike:>6}  ⏳ No Data")
+
+        if diagnostics:
+            cand_lines.append("─── 日期过滤与空列表说明 ───")
+            for d in diagnostics:
+                cand_lines.append(f"│ {d}")
+
+        # Wrap candidates in expandable blockquote
+        blockquote_content = '\n'.join(cand_lines)
+        lines.append(f"\n<blockquote expandable>{blockquote_content}</blockquote>")
+
+        # Summary
+        if found:
+            lines.append(f"✅ → <b>{result['candidate'].localSymbol}</b>")
+        else:
+            valid = [e for e in checked if e['net_credit'] is not None]
+            if valid:
+                best = max(valid, key=lambda e: e['net_credit'])
+                gap = result['min_credit'] - best['net_credit']
+                lines.append(f"❌ Best: {best['symbol']}  Credit {best['net_credit']:+.2f}  (差 ${gap:.2f})")
+            else:
+                lines.append(f"❌ All {len(checked)} candidates no data")
+
+        return '\n'.join(lines), 'HTML'
+
