@@ -88,7 +88,9 @@ class SignalGenerator:
             
         target_qty = tier_info['qty']
         adjusted_target_qty = max(0, target_qty - current_stock_lots)
-        current_qty = sum(abs(p.position) for p in existing_positions)
+        # Only short positions consume short-put capacity. Protective long puts
+        # must not reduce or inflate the strategy's target short quantity.
+        current_qty = sum(abs(p.position) for p in existing_positions if p.position < 0)
         
         if current_qty >= adjusted_target_qty:
             return None

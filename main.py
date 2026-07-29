@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import yaml
 import sys
 from datetime import datetime, timedelta
@@ -22,7 +23,39 @@ from utils.telegram_bot import TelegramBot
 # Load config
 def load_config(path='config/config.yaml'):
     with open(path, 'r') as f:
-        return yaml.safe_load(f)
+        config = yaml.safe_load(f)
+
+    # Environment-specific Telegram credentials and authorization must not
+    # live in the shared strategy configuration.
+    telegram = config.setdefault('telegram', {})
+    telegram['token'] = os.environ.get('TOPTION_TELEGRAM_TOKEN', '')
+    allowed_users = os.environ.get('TOPTION_TELEGRAM_ALLOWED_USERS', '')
+    telegram['allowed_users'] = [
+        int(uid)
+        for uid in allowed_users.replace(',', ' ').split()
+        if uid
+    ]
+
+    # An empty account ID is valid for paper/test environments; IBKR will use
+    # the connected managed account. Production can pin an explicit account.
+    config.setdefault('account', {})['id'] = os.environ.get(
+        'TOPTION_ACCOUNT_ID', ''
+    ).strip()
+    config.setdefault('ibkr', {})['port'] = int(
+        os.environ.get('TOPTION_IBKR_PORT', '7497')
+    )
+
+    return config
+
+
+def get_previous_close(ticker):
+    """Return a valid previous close, or NaN when the feed has none."""
+    for attr in ('close', 'delayedClose'):
+        value = getattr(ticker, attr, float('nan'))
+        if value == value and value > 0:
+            return value
+    return float('nan')
+
 
 class SessionContext:
     def __init__(self):
@@ -203,10 +236,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     mp = ticker.marketPrice()
                     if mp == mp and mp > 0:
                         market_price = mp
-                    if ticker.close == ticker.close and ticker.close > 0:
-                        prev_close = ticker.close
-                    elif ticker.delayedClose == ticker.delayedClose and ticker.delayedClose > 0:
-                        prev_close = ticker.delayedClose
+                    # Missing delayed data should only suppress daily PnL,
+                    # never break /positions.
+                    prev_close = get_previous_close(ticker)
 
                 if market_price == market_price and market_price > 0:
                     pnl = (market_price - avg_price) * p.position * multiplier
@@ -527,12 +559,15 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         logger.error(f"Failed to sell assigned stock: {e}")
                         if bot: await bot.send_message(f"FAILED to sell assigned stock: {e}", level='ALERT')
 
-            # Filter for Option positions
+            # Strategy-managed positions are short puts only. Long puts are
+            # protection legs and must never be counted, closed, or rolled as
+            # if they were short exposure.
             underlying_opt_positions = [
                 p for p in positions 
                 if p.contract.symbol == underlying_symbol 
                 and p.contract.secType == 'OPT'
-                and abs(p.position) > 0
+                and p.contract.right == 'P'
+                and p.position < 0
             ]
             
             # --- Logic Gate for Option Strategies ---
@@ -786,13 +821,23 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         
                         trade = await executor.place_order(clean_contract, 'BUY', qty)
                         
-                        if trade:
+                        if trade and executor.has_fill(trade):
                             exec_price = trade.orderStatus.avgFillPrice if trade.orderStatus.avgFillPrice > 0 else pos_data['marketPrice']
-                            pnl = (avg_price - exec_price) * qty * multiplier
+                            filled_qty = executor.get_filled_quantity(trade)
+                            pnl = (avg_price - exec_price) * filled_qty * multiplier
                             price_src = "Exec" if trade.orderStatus.avgFillPrice > 0 else "Mkt"
-                            msg_pnl = f"📊 Close Report: Cost {avg_price:.2f} | {price_src} {exec_price:.2f} | PnL {pnl:+.2f}"
+                            msg_pnl = (
+                                f"📊 Close Report: Filled {filled_qty:g}/{qty:g} | "
+                                f"Cost {avg_price:.2f} | {price_src} {exec_price:.2f} | "
+                                f"PnL {pnl:+.2f}"
+                            )
                             logger.info(msg_pnl)
                             if bot: await bot.send_message(msg_pnl, level='INFO')
+                        elif bot:
+                            await bot.send_message(
+                                f"Close Order Not Filled for {clean_contract.localSymbol}",
+                                level='ALERT'
+                            )
 
                         audit_logger.log_trade(
                             'CLOSE', clean_contract.localSymbol, qty, trade.order.lmtPrice if trade else 0,
@@ -822,7 +867,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                                 
                                 trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty)
                                 
-                                is_filled = trade_roll and trade_roll.orderStatus.status == 'Filled'
+                                is_filled = executor.is_filled(trade_roll, qty)
                                 audit_logger.log_trade(
                                     'ROLL_COMBO', f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", qty, 
                                     trade_roll.order.lmtPrice if trade_roll else 0, signal['reason'], signal.get('context'), trace_id=trace_id
@@ -912,7 +957,13 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                             
                             # Pre-flight Check (Fresh Positions + Open Orders)
                             fresh_positions = await connector.ib.reqPositionsAsync()
-                            fresh_opt_pos = [p for p in fresh_positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
+                            fresh_opt_pos = [
+                                p for p in fresh_positions
+                                if p.contract.symbol == underlying_symbol
+                                and p.contract.secType == 'OPT'
+                                and p.contract.right == 'P'
+                                and p.position < 0
+                            ]
                             fresh_qty = sum(abs(p.position) for p in fresh_opt_pos)
                             
                             open_orders_req = await connector.ib.reqOpenOrdersAsync()
@@ -936,8 +987,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                                 trade = await executor.place_order(best_contract, 'SELL', qty)
                                 symbol_desc = best_contract.localSymbol
                             
-                            if trade:
-                                # Mark as triggered IMMEDIATELY
+                            if trade and executor.has_fill(trade):
+                                # A partial fill still consumes this daily dip
+                                # trigger; the next loop reconciles actual size.
                                 dip_state['triggered'].add(idx)
                                 
                                 audit_logger.log_trade(
@@ -1004,7 +1056,13 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     
                     # Pre-flight re-check
                     fresh_positions = await connector.ib.reqPositionsAsync()
-                    fresh_opt_positions = [p for p in fresh_positions if p.contract.symbol == underlying_symbol and p.contract.secType == 'OPT']
+                    fresh_opt_positions = [
+                        p for p in fresh_positions
+                        if p.contract.symbol == underlying_symbol
+                        and p.contract.secType == 'OPT'
+                        and p.contract.right == 'P'
+                        and p.position < 0
+                    ]
                     fresh_total_qty = sum(abs(p.position) for p in fresh_opt_positions)
                     expected_qty_at_signal = entry_signal['context']['current_qty']
                     
@@ -1020,7 +1078,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         trade = await executor.place_order(best_contract, 'SELL', qty)
                         symbol_desc = best_contract.localSymbol
                     
-                    if trade:
+                    if trade and executor.has_fill(trade):
                         audit_logger.log_trade(
                             'OPEN', symbol_desc, qty, trade.order.lmtPrice,
                             entry_signal['reason'], entry_signal.get('context'), trace_id=trace_id

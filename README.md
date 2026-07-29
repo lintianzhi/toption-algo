@@ -37,7 +37,8 @@ An automated trading bot for implementing a Short Put options strategy on a conf
    - Check "Enable ActiveX and Socket Clients"
    - Uncheck "Read-Only API"
    - Note the **Socket Port** (Default: 7497 for Paper, 7496 for Live).
-4. **Telegram Bot Token** (Optional but recommended).
+4. **Telegram Bot Token** (Optional but recommended). Keep tokens in
+   environment variables, never in tracked YAML files.
 
 ## Installation
 
@@ -59,11 +60,6 @@ Edit `config/config.yaml` to match your trading preferences.
 ### Key Settings
 
 ```yaml
-# Telegram Configuration
-telegram:
-  token: "YOUR_BOT_TOKEN"
-  allowed_users: [12345678]
-
 # Strategy Settings
 strategy:
   timezone: "America/New_York"
@@ -77,6 +73,22 @@ strategy:
       - { vxn_min: 0, vxn_max: 20.37, qty: 2, otm_pct: 0.00 }
       # ...
 ```
+
+For direct Python execution, provide Telegram credentials and authorized user
+IDs through environment variables:
+
+```bash
+export TOPTION_TELEGRAM_TOKEN="YOUR_MAIN_BOT_TOKEN"
+export TOPTION_CONFIG_BOT_TOKEN="YOUR_CONFIG_BOT_TOKEN"
+export TOPTION_TELEGRAM_ALLOWED_USERS="12345678,87654321"
+export TOPTION_ACCOUNT_ID=""  # Empty is allowed for paper/test environments
+export TOPTION_IBKR_PORT="7497"  # Paper: 7497/4002; live: 7496/4001
+```
+
+When using `manage.sh`, store these environment-specific variables in the private local file
+`.tokens.env`. The script loads and exports this file automatically before
+starting either bot. This file is ignored by Git and should be readable only by
+the local user.
 
 ## Running the Bot
 

@@ -50,7 +50,8 @@ class AuditLogger:
 
     def log_execution(self, trace_id, trade):
         """
-        Logs a successful order execution to the order audit file.
+        Logs an actual full or partial fill to the order audit file.
+        An order object alone is not evidence of execution.
         """
         if not trace_id:
             self.logger.warning("Cannot log execution without trace_id")
@@ -60,6 +61,18 @@ class AuditLogger:
         contract = trade.contract
         order = trade.order
         status = trade.orderStatus
+
+        try:
+            filled_quantity = float(status.filled or 0)
+        except (TypeError, ValueError):
+            filled_quantity = 0.0
+
+        if filled_quantity <= 0:
+            self.logger.warning(
+                f"Skipping execution audit for unfilled order "
+                f"{getattr(order, 'orderId', '')}: status={status.status}"
+            )
+            return False
         
         # Calculate average fill price and total commission
         avg_price = status.avgFillPrice
@@ -74,13 +87,15 @@ class AuditLogger:
                     timestamp, 
                     contract.localSymbol, 
                     order.action, 
-                    status.filled, 
+                    filled_quantity,
                     avg_price, 
                     order.orderId, 
                     commission
                 ])
             
             self.logger.info(f"ORDER_AUDIT [{trace_id}]: Filled {status.filled} {contract.localSymbol} @ {avg_price}")
+            return True
             
         except Exception as e:
             self.logger.error(f"Failed to write order audit log: {e}")
+            return False

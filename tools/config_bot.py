@@ -23,7 +23,6 @@ from telegram.ext import (
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, 'config', 'config.yaml')
 BACKUP_DIR = os.path.join(BASE_DIR, 'config', 'backups')
-BOT_CONFIG = os.path.join(BASE_DIR, 'config', 'config_bot.yaml')
 
 logging.basicConfig(
     level=logging.INFO,
@@ -176,9 +175,14 @@ def find_field_type(path):
 
 def get_allowed_users():
     try:
-        cfg = load_config()
-        return set(int(uid) for uid in cfg.get('telegram', {}).get('allowed_users', []))
-    except Exception:
+        raw = os.environ.get('TOPTION_TELEGRAM_ALLOWED_USERS', '')
+        return set(
+            int(uid)
+            for uid in raw.replace(',', ' ').split()
+            if uid
+        )
+    except ValueError:
+        logger.error("TOPTION_TELEGRAM_ALLOWED_USERS contains a non-numeric UID.")
         return set()
 
 
@@ -337,7 +341,8 @@ def build_show_config():
 
     # IBKR (sanitized)
     ibkr = cfg.get('ibkr', {})
-    lines.append(f"\n🔌 *IBKR*  {ibkr.get('host', '?')}:{ibkr.get('port', '?')}")
+    ibkr_port = os.environ.get('TOPTION_IBKR_PORT', '7497')
+    lines.append(f"\n🔌 *IBKR*  {ibkr.get('host', '?')}:{ibkr_port}")
 
     return '\n'.join(lines)
 
@@ -667,19 +672,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════
 
 def main():
-    # Load config bot token
-    if not os.path.exists(BOT_CONFIG):
-        print(f"❌ 未找到: {BOT_CONFIG}")
-        print(f"请创建该文件并填入独立 Bot Token:")
-        print(f'  token: "YOUR_BOT_TOKEN_HERE"')
-        sys.exit(1)
-
-    with open(BOT_CONFIG, 'r', encoding='utf-8') as f:
-        bot_cfg = yaml.safe_load(f)
-
-    token = bot_cfg.get('token', '')
+    # Prefer an environment variable so credentials are never committed.
+    token = os.environ.get('TOPTION_CONFIG_BOT_TOKEN', '')
     if not token:
-        print("❌ config_bot.yaml 中 token 为空，请填入独立 Bot Token")
+        print("❌ 请设置环境变量 TOPTION_CONFIG_BOT_TOKEN")
         sys.exit(1)
 
     # Verify main config is readable

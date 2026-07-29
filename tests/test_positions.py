@@ -2,8 +2,20 @@ import unittest
 from unittest.mock import MagicMock, AsyncMock
 import asyncio
 from datetime import datetime
+from ib_insync import Ticker
+from main import get_previous_close
 
 class TestPositionsCommand(unittest.TestCase):
+    def test_previous_close_missing_delayed_attribute_is_safe(self):
+        """A real Ticker has no delayedClose attribute in this ib_insync version."""
+        ticker = Ticker()
+        self.assertFalse(hasattr(ticker, 'delayedClose'))
+        self.assertNotEqual(get_previous_close(ticker), get_previous_close(ticker))
+
+    def test_previous_close_uses_standard_close(self):
+        ticker = Ticker(close=123.45)
+        self.assertEqual(get_previous_close(ticker), 123.45)
+
     def test_get_positions_mocked_success(self):
         # Mock connector
         connector = MagicMock()
@@ -163,10 +175,7 @@ class TestPositionsCommand(unittest.TestCase):
                     mp = ticker.marketPrice()
                     if mp == mp and mp > 0:
                         market_price = mp
-                    if ticker.close == ticker.close and ticker.close > 0:
-                        prev_close = ticker.close
-                    elif ticker.delayedClose == ticker.delayedClose and ticker.delayedClose > 0:
-                        prev_close = ticker.delayedClose
+                    prev_close = get_previous_close(ticker)
 
                 if market_price == market_price and market_price > 0:
                     pnl = (market_price - avg_price) * p.position * multiplier

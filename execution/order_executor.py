@@ -14,6 +14,34 @@ class OrderExecutor:
         self.wait_time = exec_config.get('algo_wait_seconds', 5)
         self.max_attempts = exec_config.get('max_chase_attempts', 10)
 
+    @staticmethod
+    def get_filled_quantity(trade):
+        """Return the broker-reported filled quantity, or zero."""
+        if not trade or not getattr(trade, 'orderStatus', None):
+            return 0.0
+        try:
+            return float(trade.orderStatus.filled or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @classmethod
+    def has_fill(cls, trade):
+        """True when at least part of an order actually filled."""
+        return cls.get_filled_quantity(trade) > 0
+
+    @classmethod
+    def is_filled(cls, trade, expected_quantity=None):
+        """True only when IBKR reports a complete fill."""
+        if not trade or not getattr(trade, 'orderStatus', None):
+            return False
+        if trade.orderStatus.status != 'Filled':
+            return False
+
+        filled = cls.get_filled_quantity(trade)
+        if expected_quantity is None:
+            return filled > 0
+        return filled >= float(expected_quantity)
+
     async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None):
         """
         Places a limit order with smart chasing logic (Passive -> Aggressive).
@@ -124,13 +152,13 @@ class OrderExecutor:
         
         # Leg 1: Sell Short Put
         trade_short = await self.place_order(short_contract, 'SELL', quantity)
-        if not trade_short or trade_short.orderStatus.status != 'Filled':
+        if not self.is_filled(trade_short, quantity):
             self.logger.warning("Short Put leg failed or was not filled. Aborting spread execution.")
             return trade_short
 
         # Leg 2: Buy Protection Long Put
         trade_long = await self.place_order(long_contract, 'BUY', quantity)
-        if not trade_long or trade_long.orderStatus.status != 'Filled':
+        if not self.is_filled(trade_long, quantity):
             self.logger.warning("Long Put protection leg failed to fill. Short Put is open.")
         
         return trade_short
@@ -238,7 +266,18 @@ class OrderExecutor:
             await asyncio.sleep(self.wait_time)
             
             if trade.isDone():
-                self.logger.info(f"Order Filled @ {trade.orderStatus.avgFillPrice}")
+                status = trade.orderStatus.status
+                filled = self.get_filled_quantity(trade)
+                expected = getattr(order, 'totalQuantity', None)
+                if self.is_filled(trade, expected):
+                    self.logger.info(f"Order Filled @ {trade.orderStatus.avgFillPrice}")
+                elif filled > 0:
+                    self.logger.warning(
+                        f"Order ended with partial fill: status={status}, "
+                        f"filled={filled}/{expected}"
+                    )
+                else:
+                    self.logger.warning(f"Order ended without a fill: status={status}")
                 return trade
             
             # Adjust Price

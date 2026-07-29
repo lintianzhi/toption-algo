@@ -1,11 +1,12 @@
 #!/bin/bash
 
 # Configuration
-BOT_DIR="/Users/mt/workspace/toption-algo"
+BOT_DIR=`pwd`
 PYTHON_BIN="$BOT_DIR/venv/bin/python"
 MAIN_SCRIPT="$BOT_DIR/main.py"
 PID_FILE="$BOT_DIR/bot.pid"
 LOG_FILE="$BOT_DIR/data/logs/bot.log"
+TOKEN_FILE="$BOT_DIR/.tokens.env"
 
 # Ensure log directory exists
 mkdir -p "$BOT_DIR/data/logs"
@@ -15,6 +16,20 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m' # No Color
+
+load_tokens() {
+    if [ ! -f "$TOKEN_FILE" ]; then
+        echo -e "${YELLOW}Token file not found: $TOKEN_FILE${NC}"
+        return 1
+    fi
+
+    # Export every variable declared in the private token file to child
+    # processes started by this script.
+    set -a
+    # shellcheck disable=SC1090
+    . "$TOKEN_FILE"
+    set +a
+}
 
 is_running() {
     if [ -f "$PID_FILE" ]; then
@@ -42,6 +57,7 @@ start() {
         return
     fi
 
+    load_tokens || echo -e "${YELLOW}Starting without Telegram credentials.${NC}"
     rotate_log
 
     echo -e "${GREEN}Starting Bot...${NC}"
@@ -144,6 +160,12 @@ config_start() {
         echo -e "${YELLOW}Config Bot is already running (PID: $(cat "$CONFIG_PID_FILE")).${NC}"
         return
     fi
+
+    if ! load_tokens || [ -z "$TOPTION_CONFIG_BOT_TOKEN" ]; then
+        echo -e "${RED}TOPTION_CONFIG_BOT_TOKEN is not configured in $TOKEN_FILE.${NC}"
+        return 1
+    fi
+
     echo -e "${GREEN}Starting Config Bot...${NC}"
     nohup "$PYTHON_BIN" -u "$CONFIG_BOT_SCRIPT" >> "$CONFIG_LOG_FILE" 2>&1 &
     PID=$!

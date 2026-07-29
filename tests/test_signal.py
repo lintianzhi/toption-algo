@@ -110,6 +110,23 @@ class TestSignalGenerator(unittest.TestCase):
         )
         self.assertIsNone(signal_none)
 
+    def test_protective_long_put_does_not_consume_short_capacity(self):
+        """A long protection leg must not be counted as short-put exposure."""
+        short_put = MagicMock()
+        short_put.position = -1
+        protective_put = MagicMock()
+        protective_put.position = 1
+
+        signal = self.signal_gen.check_entry_signal(
+            current_price=100,
+            vxn_value=25,
+            existing_positions=[short_put, protective_put],
+        )
+
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal['qty'], 1)
+        self.assertEqual(signal['context']['current_qty'], 1)
+
     def test_entry_signal_protection(self):
         """Test entry signal includes long_strike when protection is enabled and VXN >= threshold."""
         self.config['strategy']['entry']['protection'] = {

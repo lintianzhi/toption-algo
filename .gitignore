@@ -7,3 +7,5 @@ data
 config/backups/
 .venv/
 qqq_analysis.png
+.env
+.tokens.env

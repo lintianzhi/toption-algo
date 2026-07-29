@@ -1,5 +1,4 @@
 account:
-  id: ''
   currency: USD
 symbol:
   underlying: QQQ
@@ -24,81 +23,105 @@ strategy:
     frequency: daily
     protection:
       enabled: true
-      vxn_threshold: 25.0
+      vxn_threshold: 30.0
       otm_pct: -0.06
     tiers:
     - vxn_min: 0
       vxn_max: 20.37
-      qty: 2
-      otm_pct: -0.02
+      qty: 3
+      otm_pct: -0.005
     - vxn_min: 20.37
       vxn_max: 22.7
-      qty: 4
-      otm_pct: -0.02
+      qty: 6
+      otm_pct: -0.005
     - vxn_min: 22.7
       vxn_max: 25.0
-      qty: 6
-      otm_pct: -0.02
-    - vxn_min: 25.0
-      vxn_max: 36.0
       qty: 8
+      otm_pct: -0.01
+    - vxn_min: 25.0
+      vxn_max: 30.0
+      qty: 9
+      otm_pct: -0.02
+    - vxn_min: 30.0
+      vxn_max: 36.0
+      qty: 10
       otm_pct: -0.02
     - vxn_min: 36.0
       vxn_max: 45.0
-      qty: 10
+      qty: 12
       otm_pct: -0.02
     - vxn_min: 45.0
       vxn_max: 999.0
-      qty: 12
-      otm_pct: -0.02
+      qty: 13
+      otm_pct: -0.03
   dip_sell_put:
     enabled: true
     rules:
-    - drop_pct: 1.0
-      max_pos: 10
-      add_qty: 1
-      otm_pct: -0.02
-      dte: 4
-    - drop_pct: 2.0
-      max_pos: 9
-      add_qty: 1
-      otm_pct: -0.02
-      dte: 4
     - drop_pct: 3.0
+      max_pos: 16
+      add_qty: 8
+      otm_pct: -0.015
+      dte: 3
+    - drop_pct: 2.0
+      max_pos: 15
+      add_qty: 7
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 1.0
+      max_pos: 13
+      add_qty: 6
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 0.7
+      max_pos: 12
+      add_qty: 5
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 0.6
+      max_pos: 11
+      add_qty: 4
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 0.5
       max_pos: 10
+      add_qty: 3
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 0.4
+      max_pos: 9
+      add_qty: 2
+      otm_pct: -0.02
+      dte: 3
+    - drop_pct: 0.3
+      max_pos: 8
       add_qty: 1
       otm_pct: -0.02
-      dte: 4
+      dte: 3
   roll:
     enabled: true
     trigger_itm_pct: 0.01
-    max_itm_pct: 0.005
+    max_itm_pct: 0.001
     max_days_out: 30
     target_credit: 0.0
-    allow_debit: 0.9
+    allow_debit: 0.4
   close:
     take_profit:
-      enabled: false
+      enabled: true
       min_profit_pct: 0.9
       max_price: 0.3
     stop_loss:
-      enabled: true
+      enabled: false
       max_delta: 0.85
     time_exit:
       enabled: true
       minutes_before_close: 15
   assignment:
-    max_held_stock_lots: 2
+    max_held_stock_lots: 1
     always_roll_within_dte: 7
 ibkr:
   host: 127.0.0.1
-  port: 7497
-  client_id: 1
+  client_id: 7
   allow_delayed_data: true
 logging:
   level: INFO
   file: data/logs/trading.log
-telegram:
-  token: 8165550528:AAEoVaX_54tWq3dgHD1PoEqaZEyfyvnam-U
-  allowed_users:
-  - 7546976708
