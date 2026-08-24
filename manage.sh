@@ -1,7 +1,8 @@
 #!/bin/bash
 
-# Configuration
-BOT_DIR=`pwd`
+# Configuration: resolve paths from this script, not the caller's working
+# directory (important for systemd/cron and remote administration).
+BOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN="$BOT_DIR/venv/bin/python"
 MAIN_SCRIPT="$BOT_DIR/main.py"
 PID_FILE="$BOT_DIR/bot.pid"
@@ -161,8 +162,15 @@ config_start() {
         return
     fi
 
-    if ! load_tokens || [ -z "$TOPTION_CONFIG_BOT_TOKEN" ]; then
+    if ! load_tokens; then
+        return 1
+    fi
+    if [ -z "$TOPTION_CONFIG_BOT_TOKEN" ]; then
         echo -e "${RED}TOPTION_CONFIG_BOT_TOKEN is not configured in $TOKEN_FILE.${NC}"
+        return 1
+    fi
+    if [ -z "$TOPTION_TELEGRAM_ALLOWED_USERS" ]; then
+        echo -e "${RED}TOPTION_TELEGRAM_ALLOWED_USERS is not configured in $TOKEN_FILE.${NC}"
         return 1
     fi
 

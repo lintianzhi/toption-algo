@@ -10,10 +10,13 @@ import sys
 import yaml
 import shutil
 import glob
+import fcntl
 import logging
+import shlex
 from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import Conflict
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters
@@ -23,12 +26,79 @@ from telegram.ext import (
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, 'config', 'config.yaml')
 BACKUP_DIR = os.path.join(BASE_DIR, 'config', 'backups')
+TOKEN_FILE = os.path.join(BASE_DIR, '.tokens.env')
+LOCK_FILE = os.path.join(BASE_DIR, 'data', 'config_bot.lock')
 
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger('ConfigBot')
+# httpx logs Telegram request URLs, which contain the bot token.
+logging.getLogger('httpx').setLevel(logging.WARNING)
+
+
+def load_local_environment(path=TOKEN_FILE):
+    """Load TOPTION_* values from the local env file without executing it."""
+    if not os.path.exists(path):
+        return False
+
+    with open(path, 'r', encoding='utf-8') as env_file:
+        for line_number, raw_line in enumerate(env_file, start=1):
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if '=' not in line:
+                logger.warning(f"Ignoring invalid env line {line_number} in {path}")
+                continue
+
+            key, raw_value = line.split('=', 1)
+            key = key.strip()
+            if not key.startswith('TOPTION_'):
+                continue
+
+            try:
+                parts = shlex.split(raw_value, comments=True, posix=True)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid value for {key} on line {line_number} of {path}: {exc}"
+                ) from exc
+
+            value = ' '.join(parts) if parts else ''
+            os.environ.setdefault(key, value)
+
+    return True
+
+
+def acquire_instance_lock(path=LOCK_FILE):
+    """Prevent two config bot pollers from running in the same deployment."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lock_file = open(path, 'w', encoding='utf-8')
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock_file.close()
+        raise RuntimeError(
+            f"另一个 Config Bot 实例正在运行（锁文件：{path}）"
+        ) from exc
+
+    lock_file.write(str(os.getpid()))
+    lock_file.flush()
+    return lock_file
+
+
+async def error_handler(update, context):
+    """Report polling conflicts clearly instead of an unhandled traceback."""
+    if isinstance(context.error, Conflict):
+        logger.critical(
+            "Telegram polling conflict: this bot token is already being used "
+            "by another Config Bot instance. Stop the other process/server."
+        )
+        return
+    logger.error(
+        "Unhandled Config Bot error",
+        exc_info=(type(context.error), context.error, context.error.__traceback__),
+    )
 
 
 # ══════════════════════════════════════════
@@ -672,10 +742,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════
 
 def main():
-    # Prefer an environment variable so credentials are never committed.
+    # Also load the ignored local file so direct/system-service launches have
+    # the same authorization settings as manage.sh. Existing process
+    # environment variables take precedence.
+    try:
+        load_local_environment()
+    except ValueError as exc:
+        print(f"❌ 无法读取 {TOKEN_FILE}: {exc}")
+        sys.exit(1)
+
     token = os.environ.get('TOPTION_CONFIG_BOT_TOKEN', '')
     if not token:
-        print("❌ 请设置环境变量 TOPTION_CONFIG_BOT_TOKEN")
+        print(f"❌ 请在 {TOKEN_FILE} 中设置 TOPTION_CONFIG_BOT_TOKEN")
+        sys.exit(1)
+
+    allowed_users = get_allowed_users()
+    if not allowed_users:
+        print(f"❌ 请在 {TOKEN_FILE} 中设置 TOPTION_TELEGRAM_ALLOWED_USERS")
+        sys.exit(1)
+
+    try:
+        instance_lock = acquire_instance_lock()
+    except RuntimeError as exc:
+        print(f"❌ {exc}")
         sys.exit(1)
 
     # Verify main config is readable
@@ -685,10 +774,11 @@ def main():
         print(f"❌ 无法读取主配置文件 {CONFIG_PATH}: {e}")
         sys.exit(1)
 
-    logger.info(f"Allowed users: {get_allowed_users()}")
+    logger.info(f"Allowed users: {allowed_users}")
     logger.info(f"Config path: {CONFIG_PATH}")
 
     app = ApplicationBuilder().token(token).connect_timeout(30).read_timeout(30).build()
+    app.add_error_handler(error_handler)
 
     # Register handlers
     app.add_handler(CommandHandler('start', cmd_help))
@@ -702,7 +792,11 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Config Bot starting...")
-    app.run_polling(drop_pending_updates=True)
+    try:
+        app.run_polling(drop_pending_updates=True)
+    finally:
+        fcntl.flock(instance_lock.fileno(), fcntl.LOCK_UN)
+        instance_lock.close()
 
 
 if __name__ == '__main__':

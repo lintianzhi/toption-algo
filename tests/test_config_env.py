@@ -5,7 +5,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from main import load_config
-from tools.config_bot import get_allowed_users
+from tools.config_bot import (
+    acquire_instance_lock,
+    get_allowed_users,
+    load_local_environment,
+)
 
 
 class TestEnvironmentConfig(unittest.TestCase):
@@ -49,6 +53,34 @@ class TestEnvironmentConfig(unittest.TestCase):
             clear=False,
         ):
             self.assertEqual(get_allowed_users(), {123, 456})
+
+    def test_config_bot_can_load_ignored_local_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp, '.tokens.env')
+            env_path.write_text(
+                "TOPTION_CONFIG_BOT_TOKEN='config-token'\n"
+                "TOPTION_TELEGRAM_ALLOWED_USERS='123,456'\n",
+                encoding='utf-8',
+            )
+
+            with patch.dict(os.environ, {}, clear=True):
+                loaded = load_local_environment(env_path)
+                allowed_users = get_allowed_users()
+                token = os.environ.get('TOPTION_CONFIG_BOT_TOKEN')
+
+        self.assertTrue(loaded)
+        self.assertEqual(token, 'config-token')
+        self.assertEqual(allowed_users, {123, 456})
+
+    def test_config_bot_rejects_second_instance_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp, 'config_bot.lock')
+            first_lock = acquire_instance_lock(lock_path)
+            try:
+                with self.assertRaises(RuntimeError):
+                    acquire_instance_lock(lock_path)
+            finally:
+                first_lock.close()
 
 
 if __name__ == '__main__':

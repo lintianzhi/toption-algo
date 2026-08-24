@@ -9,3 +9,4 @@ config/backups/
 qqq_analysis.png
 .env
 .tokens.env
+.tokens.env.*
