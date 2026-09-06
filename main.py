@@ -679,8 +679,14 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             roll_config = config['strategy'].get('roll', {})
             assignment_config = config['strategy'].get('assignment', {})
             always_roll_dte = assignment_config.get('always_roll_within_dte', 7)
+            roll_stop_before_close = roll_config.get(
+                'stop_before_close_minutes', 15
+            )
+            can_roll_now = market_clock.can_roll_positions(
+                roll_stop_before_close
+            )
 
-            if roll_config.get('enabled', True):
+            if roll_config.get('enabled', True) and can_roll_now:
                 roll_trigger = roll_config.get('trigger_itm_pct', 0.01)
                 roll_triggered_positions = []
                 
@@ -850,8 +856,33 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         exclude_con_ids = set()
                         
                         while True:
+                            if not market_clock.can_roll_positions(roll_stop_before_close):
+                                msg = (
+                                    f"Roll skipped for {clean_contract.localSymbol}: "
+                                    f"inside {roll_stop_before_close}-minute "
+                                    "pre-close safety window. Position left unchanged."
+                                )
+                                logger.warning(msg)
+                                if bot:
+                                    await bot.send_message(msg, level='WARNING')
+                                break
+
                             roll_result = await roll_finder.find_best_roll(clean_contract, underlying_price, exclude_con_ids=exclude_con_ids)
                             roll_candidate = roll_result['candidate']
+
+                            # Searching market data can take long enough to cross
+                            # the cutoff. Never execute or force-close as a roll
+                            # fallback after the safety window has begun.
+                            if not market_clock.can_roll_positions(roll_stop_before_close):
+                                msg = (
+                                    f"Roll search stopped for {clean_contract.localSymbol}: "
+                                    f"entered {roll_stop_before_close}-minute "
+                                    "pre-close safety window. Position left unchanged."
+                                )
+                                logger.warning(msg)
+                                if bot:
+                                    await bot.send_message(msg, level='WARNING')
+                                break
                             
                             # Send diagnostic report to Telegram (single HTML message with expandable blockquote)
                             report_text, report_parse_mode = RollFinder.format_report(roll_result, clean_contract.localSymbol)
@@ -860,6 +891,17 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                             
                             if roll_candidate:
                                 if not await verify_position(clean_contract.conId, qty): break
+
+                                if not market_clock.can_roll_positions(roll_stop_before_close):
+                                    msg = (
+                                        f"Roll order skipped for {clean_contract.localSymbol}: "
+                                        "pre-close cutoff reached before submission. "
+                                        "Position left unchanged."
+                                    )
+                                    logger.warning(msg)
+                                    if bot:
+                                        await bot.send_message(msg, level='WARNING')
+                                    break
 
                                 msg = f"Rolling {clean_contract.localSymbol} -> {roll_candidate.localSymbol}"
                                 logger.info(msg)

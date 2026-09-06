@@ -188,6 +188,7 @@ CATS = {
         'icon': '🔄', 'name': '移仓 Roll',
         'fields': [
             ('strategy.roll.enabled',          '启用移仓',       'bool'),
+            ('strategy.roll.stop_before_close_minutes', '收盘前停止分钟', 'int'),
             ('strategy.roll.trigger_itm_pct',  'ITM 触发%',     'float'),
             ('strategy.roll.max_itm_pct',      'Roll允许ITM%',  'float'),
             ('strategy.roll.max_days_out',     '最远天数',       'int'),
@@ -389,6 +390,7 @@ def build_show_config():
     r_icon = '✅' if roll.get('enabled') else '❌'
     lines.append(f"\n🔄 *Roll*  {r_icon}  ITM>{roll.get('trigger_itm_pct', '?')}%  max {roll.get('max_days_out', '?')}天")
     lines.append(f"  目标Credit≥{roll.get('target_credit', '?')}  允许Debit≤{roll.get('allow_debit', '?')}")
+    lines.append(f"  收盘前{roll.get('stop_before_close_minutes', 30)}分钟停止Roll")
 
     # Close
     c = s.get('close', {})

@@ -152,6 +152,21 @@ class MarketClock:
         
         now = self.get_current_time().time()
         return self.close_window_start <= now <= self.close_window_end
+
+    def can_roll_positions(self, stop_before_close_minutes=30):
+        """Return False inside the pre-close no-roll safety window."""
+        if not self.is_market_open() or not self.market_close_time:
+            return False
+
+        now = self.get_current_time()
+        close_dt = datetime.combine(now.date(), self.market_close_time)
+        if now.tzinfo:
+            close_dt = self.tz.localize(close_dt)
+
+        cutoff = close_dt - timedelta(
+            minutes=max(0, int(stop_before_close_minutes))
+        )
+        return now < cutoff
     
     def is_time_data_ready(self):
         """Check if we have successfully loaded market hours."""

@@ -29,11 +29,11 @@ strategy:
     - vxn_min: 0
       vxn_max: 20.37
       qty: 3
-      otm_pct: -0.005
+      otm_pct: -0.01
     - vxn_min: 20.37
       vxn_max: 22.7
       qty: 6
-      otm_pct: -0.005
+      otm_pct: -0.01
     - vxn_min: 22.7
       vxn_max: 25.0
       qty: 8
@@ -99,6 +99,7 @@ strategy:
       dte: 3
   roll:
     enabled: true
+    stop_before_close_minutes: 15
     trigger_itm_pct: 0.01
     max_itm_pct: 0.001
     max_days_out: 30
@@ -116,8 +117,8 @@ strategy:
       enabled: true
       minutes_before_close: 15
   assignment:
-    max_held_stock_lots: 1
-    always_roll_within_dte: 7
+    max_held_stock_lots: 2
+    always_roll_within_dte: 5
 ibkr:
   host: 127.0.0.1
   client_id: 7
