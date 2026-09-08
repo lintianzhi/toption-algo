@@ -29,7 +29,7 @@ strategy:
     - vxn_min: 0
       vxn_max: 20.37
       qty: 3
-      otm_pct: -0.01
+      otm_pct: -0.005
     - vxn_min: 20.37
       vxn_max: 22.7
       qty: 6
