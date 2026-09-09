@@ -29,30 +29,37 @@ strategy:
     - vxn_min: 0
       vxn_max: 20.37
       qty: 3
+      max_dip_sell_qty: 6
       otm_pct: -0.005
     - vxn_min: 20.37
       vxn_max: 22.7
       qty: 6
+      max_dip_sell_qty: 8
       otm_pct: -0.01
     - vxn_min: 22.7
       vxn_max: 25.0
       qty: 8
+      max_dip_sell_qty: 11
       otm_pct: -0.01
     - vxn_min: 25.0
       vxn_max: 30.0
       qty: 9
+      max_dip_sell_qty: 13
       otm_pct: -0.02
     - vxn_min: 30.0
       vxn_max: 36.0
       qty: 10
+      max_dip_sell_qty: 15
       otm_pct: -0.02
     - vxn_min: 36.0
       vxn_max: 45.0
       qty: 12
+      max_dip_sell_qty: 16
       otm_pct: -0.02
     - vxn_min: 45.0
       vxn_max: 999.0
       qty: 13
+      max_dip_sell_qty: 16
       otm_pct: -0.03
   dip_sell_put:
     enabled: true
@@ -60,42 +67,34 @@ strategy:
     - drop_pct: 3.0
       max_pos: 16
       add_qty: 8
-      otm_pct: -0.015
       dte: 3
     - drop_pct: 2.0
       max_pos: 15
       add_qty: 7
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 1.0
       max_pos: 13
       add_qty: 6
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 0.7
       max_pos: 12
       add_qty: 5
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 0.6
       max_pos: 11
       add_qty: 4
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 0.5
       max_pos: 10
       add_qty: 3
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 0.4
       max_pos: 9
       add_qty: 2
-      otm_pct: -0.02
       dte: 3
     - drop_pct: 0.3
       max_pos: 8
       add_qty: 1
-      otm_pct: -0.02
       dte: 3
   roll:
     enabled: true

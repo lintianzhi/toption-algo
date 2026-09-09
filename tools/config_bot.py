@@ -107,7 +107,16 @@ async def error_handler(update, context):
 
 def load_config():
     with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    # Older server configs can be edited without manually migrating each tier.
+    strategy = cfg.get('strategy', {})
+    rules = strategy.get('dip_sell_put', {}).get('rules', [])
+    default_cap = max((rule['max_pos'] for rule in rules), default=0)
+    for tier in strategy.get('entry', {}).get('tiers', []):
+        tier.setdefault('max_dip_sell_qty', default_cap)
+    for rule in rules:
+        rule.pop('otm_pct', None)
+    return cfg
 
 
 def save_config(data):
@@ -168,8 +177,9 @@ CATS = {
         'array': (
             'strategy.entry.tiers', 'VXN 分档',
             [('vxn_min', '下限', 'float'), ('vxn_max', '上限', 'float'),
-             ('qty', '手数', 'int'), ('otm_pct', 'OTM%', 'float')],
-            lambda i, t: f"#{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}",
+             ('qty', '手数', 'int'), ('otm_pct', 'OTM%', 'float'),
+             ('max_dip_sell_qty', '跌幅加仓总持仓上限', 'int')],
+            lambda i, t: f"#{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, Dip上限 {t.get('max_dip_sell_qty', '规则上限')}",
         ),
     },
     'dip': {
@@ -180,7 +190,7 @@ CATS = {
         'array': (
             'strategy.dip_sell_put.rules', '跌买规则',
             [('drop_pct', '跌幅%', 'float'), ('max_pos', '最大持仓', 'int'),
-             ('add_qty', '加仓量', 'int'), ('otm_pct', 'OTM%', 'float'), ('dte', 'DTE', 'int')],
+             ('add_qty', '加仓量', 'int'), ('dte', 'DTE', 'int')],
             lambda i, r: f"#{i+1} 跌{r['drop_pct']}% → +{r['add_qty']}手 (max {r['max_pos']}), {r['dte']}DTE",
         ),
     },
@@ -376,7 +386,7 @@ def build_show_config():
     lines.append(f"📈 *Entry*  DTE={e.get('dte', '?')}")
     lines.append(f"  保护: {p_icon}  VXN≥{prot.get('vxn_threshold', '?')}  OTM {prot.get('otm_pct', '?')}")
     for i, t in enumerate(e.get('tiers', [])):
-        lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手")
+        lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, Dip上限 {t.get('max_dip_sell_qty', '规则上限')}")
 
     # Dip
     dip = s.get('dip_sell_put', {})

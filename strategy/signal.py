@@ -24,13 +24,20 @@ class SignalGenerator:
         self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
         return self.tiers[0]
 
+    def get_dip_sell_limit(self, vxn_value, rule, current_stock_lots=0):
+        """Combined total position cap, including stock lots as before."""
+        tier = self.get_tier(vxn_value)
+        cap = min(rule['max_pos'], tier.get('max_dip_sell_qty', rule['max_pos']))
+        return max(0, cap - current_stock_lots)
+
     def get_dip_sell_signal(self, current_price, vxn_value, rule, add_qty):
         """
         Generates signal for Dip Sell Put rule.
-        Uses rule-specific OTM percentage and DTE.
+        Uses volatility-tier OTM percentage and rule-specific DTE.
         """
         # Calculate Strike: Current Price * (1 + otm_pct)
-        otm_pct = rule.get('otm_pct', -0.05) 
+        tier = self.get_tier(vxn_value)
+        otm_pct = tier['otm_pct']
         target_strike = round(current_price * (1 + otm_pct))
         
         # Get DTE: Use rule's DTE or fallback to global entry DTE
@@ -64,6 +71,8 @@ class SignalGenerator:
                 'target_strike': target_strike,
                 'long_strike': long_strike,
                 'otm_pct': otm_pct,
+                'vxn_value': vxn_value,
+                'max_dip_sell_qty': tier.get('max_dip_sell_qty', rule['max_pos']),
                 'dte': rule_dte
             }
         }

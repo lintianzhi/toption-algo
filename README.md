@@ -92,6 +92,16 @@ the local user.
 
 ## Running the Bot
 
+Dip-sell entries use the current volatility tier's `entry.tiers[].otm_pct`
+for the short-put strike; dip rules only set the drop trigger, quantity,
+`max_pos`, and DTE. Protective long puts retain their separate protection OTM.
+The effective dip position cap is
+`max(0, min(rule.max_pos, tier.max_dip_sell_qty) - held_stock_lots)`.
+Existing short puts and pending sells count toward that cap. This is a total
+position limit for dip entries, not an additional order quantity or the normal
+entry target `qty`. The initial tier caps are 16; customize them per tier in
+Config Bot. Older configs without this field retain their rule limits.
+
 1. Ensure TWS/Gateway is running and logged in.
 2. Start the bot:
    ```bash

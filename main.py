@@ -963,7 +963,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         continue
                         
                     if drop_pct >= rule['drop_pct']:
-                        adjusted_max_pos = max(0, rule['max_pos'] - current_stock_lots)
+                        adjusted_max_pos = strategy.get_dip_sell_limit(
+                            vxn_value, rule, current_stock_lots
+                        )
                         if current_sp_qty < adjusted_max_pos:
 
                             max_add_qty = min(adjusted_max_pos - current_sp_qty, rule['add_qty'])
@@ -1015,6 +1017,14 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                                     pending_qty += (o.order.totalQuantity - o.order.filledQuantity)
 
                             total_exposure = fresh_qty + pending_qty
+                            fresh_stock_lots = int(sum(
+                                p.position for p in fresh_positions
+                                if p.contract.symbol == underlying_symbol
+                                and p.contract.secType == 'STK'
+                            ) // 100)
+                            adjusted_max_pos = strategy.get_dip_sell_limit(
+                                vxn_value, rule, fresh_stock_lots
+                            )
                             
                             if total_exposure + max_add_qty > adjusted_max_pos:
                                 logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {max_add_qty} > {adjusted_max_pos})")
