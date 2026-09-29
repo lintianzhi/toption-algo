@@ -34,13 +34,13 @@ strategy:
     - vxn_min: 20.37
       vxn_max: 22.7
       qty: 6
-      max_dip_sell_qty: 8
+      max_dip_sell_qty: 10
       otm_pct: -0.01
     - vxn_min: 22.7
       vxn_max: 25.0
       qty: 8
       max_dip_sell_qty: 11
-      otm_pct: -0.01
+      otm_pct: -0.015
     - vxn_min: 25.0
       vxn_max: 30.0
       qty: 9
@@ -107,7 +107,7 @@ strategy:
   close:
     take_profit:
       enabled: true
-      min_profit_pct: 0.9
+      min_profit_pct: 0.85
       max_price: 0.3
     stop_loss:
       enabled: false
