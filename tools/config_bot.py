@@ -110,6 +110,14 @@ def load_config():
         cfg = yaml.safe_load(f)
     # Older server configs can be edited without manually migrating each tier.
     strategy = cfg.get('strategy', {})
+    strategy.setdefault('entry', {}).setdefault('rise_reduction', {
+        'enabled': False,
+        'rules': [{'rise_pct': 0.5, 'reduce_qty': 1},
+                  {'rise_pct': 1.0, 'reduce_qty': 2},
+                  {'rise_pct': 1.5, 'reduce_qty': 3},
+                  {'rise_pct': 2.0, 'reduce_qty': 4}],
+    })
+    strategy.setdefault('assignment', {}).setdefault('hold_instead_of_roll_itm_pct', 0.02)
     rules = strategy.get('dip_sell_put', {}).get('rules', [])
     default_cap = max((rule['max_pos'] for rule in rules), default=0)
     for tier in strategy.get('entry', {}).get('tiers', []):
@@ -166,6 +174,16 @@ def parse_value(text, vtype):
 # ══════════════════════════════════════════
 
 CATS = {
+    'rise': {
+        'icon': '📉', 'name': '上涨扣减 Entry',
+        'fields': [('strategy.entry.rise_reduction.enabled', '启用上涨扣减', 'bool')],
+        'array': (
+            'strategy.entry.rise_reduction.rules', '上涨扣减阶梯',
+            [('rise_pct', '涨幅阈值%(0.5=0.5%)', 'float'),
+             ('reduce_qty', '扣减张数', 'int')],
+            lambda i, r: f"#{i+1} 涨幅≥{r['rise_pct']}% → 目标减少{r['reduce_qty']}张",
+        ),
+    },
     'entry': {
         'icon': '📈', 'name': '开仓 Entry',
         'fields': [
@@ -223,6 +241,7 @@ CATS = {
         'fields': [
             ('strategy.assignment.max_held_stock_lots',     '最大持股手数',   'int'),
             ('strategy.assignment.always_roll_within_dte',  '强制Roll天数',   'int'),
+            ('strategy.assignment.hold_instead_of_roll_itm_pct', '期限内免Roll实值比例(0.02=2%)', 'float'),
         ],
     },
     'exec': {
@@ -389,6 +408,11 @@ def build_show_config():
         lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, Dip上限 {t.get('max_dip_sell_qty', '规则上限')}")
 
     # Dip
+    rise = e.get('rise_reduction', {})
+    lines.append(f"\n📉 *上涨扣减* {'✅' if rise.get('enabled') else '❌'}（按当前涨幅实时计算）")
+    for rule in rise.get('rules', []):
+        lines.append(f"  涨幅≥{rule['rise_pct']}% → 减少{rule['reduce_qty']}张")
+
     dip = s.get('dip_sell_put', {})
     d_icon = '✅' if dip.get('enabled') else '❌'
     lines.append(f"\n📉 *Dip Sell*  {d_icon}")
@@ -415,6 +439,7 @@ def build_show_config():
 
     # Assignment
     a = s.get('assignment', {})
+    lines.append(f"  期限内实值≥{a.get('hold_instead_of_roll_itm_pct', 0.02):.1%}，接股额度内免强制Roll")
     lines.append(f"\n🛡️ *Assignment*  持股≤{a.get('max_held_stock_lots', '?')}手  强制Roll≤{a.get('always_roll_within_dte', '?')}天")
 
     # Execution

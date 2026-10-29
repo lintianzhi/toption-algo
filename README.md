@@ -92,6 +92,31 @@ the local user.
 
 ## Running the Bot
 
+Market-price reads default to `allow_previous_close=False`, including the
+underlying and VXN. If no usable quote arrives before timeout, the read returns
+0 and the strategy skips that cycle. This disables previous-close fallback;
+it does not add quote-age validation or disable delayed data.
+
+Ordinary entry supports `strategy.entry.rise_reduction.enabled` and a `rules`
+list of `{rise_pct, reduce_qty}`. Thresholds are percentage points relative to
+the previous close (0.5 means +0.5%). The highest reached threshold applies:
++0.5/+1/+1.5/+2% reduce the VXN target by 1/2/3/4 contracts respectively.
+The available quantity is `max(0, VXN target - reduction - stock lots - short puts
+- pending put sells)`. Falling back below a threshold restores capacity
+immediately; there is no daily high-water mark or forced liquidation.
+Missing current price/previous close skips ordinary entry while enabled.
+Dip Sell rules are unaffected. Pending combo orders temporarily defer ordinary
+entry to avoid counting incomplete rolls incorrectly. Config Bot has an
+上涨扣减 Entry menu; legacy configs omit/disable this feature until enabled.
+
+`strategy.assignment.hold_instead_of_roll_itm_pct` (default `0.02`) exempts
+deep ITM short puts within `always_roll_within_dte` from forced rolling, up to
+the remaining assignment capacity (`max_held_stock_lots` minus held stock lots).
+ITM is `(strike - spot) / strike`; equality qualifies. Earlier expirations get
+capacity first, shared with distant positions. Excess quantities still roll.
+This exemption only affects forced rolls: 0DTE exits and independently enabled
+stop-loss/take-profit rules remain active. It does not automatically sell calls.
+
 Dip-sell entries use the current volatility tier's `entry.tiers[].otm_pct`
 for the short-put strike; dip rules only set the drop trigger, quantity,
 `max_pos`, and DTE. Protective long puts retain their separate protection OTM.

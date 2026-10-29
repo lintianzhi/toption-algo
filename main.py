@@ -15,6 +15,8 @@ from broker.connector import IBConnector
 from broker.data_feed import DataFeed
 from strategy.signal import SignalGenerator
 from strategy.roll_finder import RollFinder
+from strategy.entry_policy import pending_entry_quantity, has_pending_combo
+from strategy.roll_policy import allocate_rolls
 from execution.order_executor import OrderExecutor
 from utils.time_utils import MarketClock
 from utils.audit_logger import AuditLogger
@@ -709,28 +711,11 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 
                 if roll_triggered_positions:
                     capacity = max(0, max_held_stock_lots - current_stock_lots)
-                    normal_roll_candidates = []
-                    
-                    for p_data, q, dte in roll_triggered_positions:
-                        if dte <= always_roll_dte:
-                            forced_rolls[p_data['contract'].conId] = q
-                        else:
-                            normal_roll_candidates.append((p_data, q))
-                    
-                    if normal_roll_candidates:
-                        total_normal_qty = sum(q for p_data, q in normal_roll_candidates)
-                        excess_to_roll = total_normal_qty - capacity
-                        
-                        if excess_to_roll > 0:
-                            normal_sorted = sorted(normal_roll_candidates, key=lambda item: item[0]['marketPrice'])
-                            remaining_excess = excess_to_roll
-                            for p_data, q in normal_sorted:
-                                if remaining_excess <= 0:
-                                    break
-                                roll_qty = min(q, remaining_excess)
-                                current_forced = forced_rolls.get(p_data['contract'].conId, 0)
-                                forced_rolls[p_data['contract'].conId] = current_forced + roll_qty
-                                remaining_excess -= roll_qty
+                    forced_rolls = allocate_rolls(
+                        roll_triggered_positions, underlying_price, capacity,
+                        always_roll_dte,
+                        assignment_config.get('hold_instead_of_roll_itm_pct', 0.02),
+                    )
 
             # 5. Check Exit/Roll Signals
             for p_data in resolved_positions:
@@ -1057,25 +1042,24 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 # Check for pending entry orders first to avoid duplicates
                 # We specifically check for open SELL orders on Puts
                 open_orders_req = await connector.ib.reqOpenOrdersAsync()
-                pending_entry_qty = 0
-                for o in open_orders_req:
-                    if (o.contract.symbol == underlying_symbol and 
-                        o.contract.secType == 'OPT' and 
-                        o.contract.right == 'P' and
-                        o.order.action == 'SELL'): 
-                        # Check remaining quantity
-                        remaining = o.order.totalQuantity - o.order.filledQuantity
-                        if remaining > 0:
-                            pending_entry_qty += remaining
-                
-                if pending_entry_qty > 0:
-                    logger.info(f"Skipping Entry Check: Found {pending_entry_qty} pending SELL orders (potential entry duplicates).")
+                pending_entry_qty = pending_entry_quantity(open_orders_req, underlying_symbol)
+                if has_pending_combo(open_orders_req, underlying_symbol):
+                    logger.info('Skipping Entry Check: combo order still pending.')
                     await asyncio.sleep(60)
                     continue
 
+                daily_change_pct = None
+                underlying_price = await feed.get_underlying_price(allow_previous_close=False)
+                vxn_value = await feed.get_vxn()
+                if underlying_price <= 0 or vxn_value <= 0:
+                    await asyncio.sleep(60)
+                    continue
+                if config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False):
+                    daily_change_pct = await feed.get_underlying_daily_change_pct(underlying_price)
                 entry_signal = strategy.check_entry_signal(
                     underlying_price, vxn_value, underlying_opt_positions, 
-                    current_stock_lots=current_stock_lots
+                    current_stock_lots=current_stock_lots,
+                    daily_change_pct=daily_change_pct, pending_qty=pending_entry_qty
                 )
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
@@ -1115,12 +1099,35 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         and p.contract.right == 'P'
                         and p.position < 0
                     ]
-                    fresh_total_qty = sum(abs(p.position) for p in fresh_opt_positions)
-                    expected_qty_at_signal = entry_signal['context']['current_qty']
-                    
-                    if fresh_total_qty > expected_qty_at_signal:
-                         logger.warning("Entry Aborted: Position count changed.")
-                         continue
+                    fresh_orders = await connector.ib.reqOpenOrdersAsync()
+                    if has_pending_combo(fresh_orders, underlying_symbol):
+                        continue
+                    fresh_stock_lots = int(sum(
+                        p.position for p in fresh_positions
+                        if p.contract.symbol == underlying_symbol and p.contract.secType == 'STK'
+                    ) // 100)
+                    fresh_price = await feed.get_underlying_price(allow_previous_close=False)
+                    fresh_vxn = await feed.get_vxn()
+                    if fresh_price <= 0 or fresh_vxn <= 0:
+                        continue
+                    fresh_change = None
+                    if config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False):
+                        fresh_change = await feed.get_underlying_daily_change_pct(fresh_price)
+                    refreshed_signal = strategy.check_entry_signal(
+                        fresh_price, fresh_vxn, fresh_opt_positions,
+                        current_stock_lots=fresh_stock_lots, daily_change_pct=fresh_change,
+                        pending_qty=pending_entry_quantity(fresh_orders, underlying_symbol),
+                    )
+                    if not refreshed_signal:
+                        logger.info('Entry skipped after exposure/market re-check.')
+                        continue
+                    if (refreshed_signal['strike'] != target_strike or
+                            refreshed_signal.get('long_strike') != long_strike):
+                        logger.info('Entry deferred: strike changed during contract selection.')
+                        continue
+                    qty = min(qty, refreshed_signal['qty'])
+                    entry_signal = refreshed_signal
+                    logger.info('Entry pre-flight: %s; submitting %s', entry_signal['reason'], qty)
                     
                     trace_id = str(uuid.uuid4())
                     if long_contract:

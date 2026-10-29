@@ -1,4 +1,5 @@
 import asyncio
+import math
 import logging
 from ib_insync import *
 import pandas as pd
@@ -21,7 +22,7 @@ class DataFeed:
         self.underlying_contract = Stock(self.underlying_symbol, stock_exchange, self.currency)
         self.vol_contract = Index(self.vol_symbol, 'CBOE', 'USD') # Volatility is typically CBOE/USD
 
-    def _extract_price(self, ticker):
+    def _extract_price(self, ticker, allow_previous_close=False):
         """Extracts the best available price from a Ticker object, supporting delayed market data and Index contracts."""
         if not ticker:
             return float('nan')
@@ -45,6 +46,8 @@ class DataFeed:
             return delayed_last
 
         # 4. Check close or delayedClose
+        if not allow_previous_close:
+            return float('nan')
         if ticker.close == ticker.close and ticker.close > 0:
             return ticker.close
         delayed_close = getattr(ticker, 'delayedClose', float('nan'))
@@ -53,15 +56,15 @@ class DataFeed:
 
         return float('nan')
 
-    async def get_market_price(self, contract):
-        """Fetch real-time or delayed market price for a contract."""
+    async def get_market_price(self, contract, allow_previous_close=False):
+        """Fetch real-time or delayed price; previous-close fallback is opt-in."""
         await self.ib.qualifyContractsAsync(contract)
         ticker = self.ib.reqMktData(contract, '', False, False)
         
         start_time = datetime.now()
         while True:
-            price = self._extract_price(ticker)
-            if price == price and price > 0:
+            price = self._extract_price(ticker, allow_previous_close)
+            if math.isfinite(price) and price > 0:
                 return price
             if (datetime.now() - start_time).seconds > 5:
                 self.logger.warning(f"Timeout waiting for price on {contract.symbol} (secType={contract.secType})")
@@ -85,9 +88,9 @@ class DataFeed:
             return contract
         return None
 
-    async def get_underlying_price(self):
+    async def get_underlying_price(self, allow_previous_close=False):
         """Get current price of underlying."""
-        return await self.get_market_price(self.underlying_contract)
+        return await self.get_market_price(self.underlying_contract, allow_previous_close)
 
     async def get_vxn(self):
         """Get current value of Volatility Index."""
@@ -113,6 +116,23 @@ class DataFeed:
             
         change = (current - prev_close) / prev_close
         return -change * 100.0
+
+    async def get_underlying_daily_change_pct(self, current_price):
+        """Percentage points vs previous close; None means unavailable.
+
+        Use the caller's current price (also used for strike selection). Never
+        replace a missing current price with yesterday's close here.
+        """
+        if not math.isfinite(current_price) or current_price <= 0:
+            return None
+        await self.ib.qualifyContractsAsync(self.underlying_contract)
+        ticker = self.ib.reqMktData(self.underlying_contract, '', False, False)
+        for _ in range(20):
+            previous_close = getattr(ticker, 'close', float('nan'))
+            if previous_close is not None and math.isfinite(previous_close) and previous_close > 0:
+                return round((current_price / previous_close - 1) * 100, 10)
+            await asyncio.sleep(0.1)
+        return None
 
     async def get_option_chain(self, dte_target=4):
         """

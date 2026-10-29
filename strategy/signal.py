@@ -1,5 +1,6 @@
 import logging
 import math
+from strategy.entry_policy import rise_reduction
 from datetime import datetime, timedelta
 
 class SignalGenerator:
@@ -77,7 +78,8 @@ class SignalGenerator:
             }
         }
 
-    def check_entry_signal(self, current_price, vxn_value, existing_positions, current_stock_lots=0):
+    def check_entry_signal(self, current_price, vxn_value, existing_positions,
+                           current_stock_lots=0, daily_change_pct=None, pending_qty=0):
         """
         Checks if we should open a NEW position.
         """
@@ -96,15 +98,21 @@ class SignalGenerator:
             tier_info = self.tiers[0]
             
         target_qty = tier_info['qty']
-        adjusted_target_qty = max(0, target_qty - current_stock_lots)
+        reduction = rise_reduction(
+            self.config['strategy']['entry'].get('rise_reduction', {}), daily_change_pct
+        )
+        if reduction is None:
+            self.logger.warning('Entry skipped: current price/previous close unavailable.')
+            return None
+        adjusted_target_qty = max(0, target_qty - reduction - current_stock_lots)
         # Only short positions consume short-put capacity. Protective long puts
         # must not reduce or inflate the strategy's target short quantity.
         current_qty = sum(abs(p.position) for p in existing_positions if p.position < 0)
         
-        if current_qty >= adjusted_target_qty:
+        if current_qty + pending_qty >= adjusted_target_qty:
             return None
 
-        qty_to_open = adjusted_target_qty - current_qty
+        qty_to_open = adjusted_target_qty - current_qty - pending_qty
         otm_pct = tier_info['otm_pct']
         
         target_strike_raw = current_price * (1 + otm_pct)
@@ -119,7 +127,7 @@ class SignalGenerator:
                 protection_otm = protection_cfg.get('otm_pct', -0.06)
                 long_strike = round(current_price * (1 + protection_otm))
 
-        signal_reason = f"VXN {vxn_value} -> Target {target_qty}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x)"
+        signal_reason = f"VXN {vxn_value} -> Target {target_qty}x, Change {daily_change_pct}%, Reduce {reduction}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x, Pending {pending_qty}x)"
         if long_strike:
             signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
 
@@ -138,6 +146,9 @@ class SignalGenerator:
                 'tier_otm_pct': otm_pct,
                 'current_qty': current_qty,
                 'target_qty': target_qty,
+                'daily_change_pct': daily_change_pct,
+                'rise_reduce_qty': reduction,
+                'pending_qty': pending_qty,
                 'current_stock_lots': current_stock_lots,
                 'adjusted_target_qty': adjusted_target_qty
             }

@@ -21,6 +21,13 @@ strategy:
   entry:
     dte: 3
     frequency: daily
+    rise_reduction:
+      enabled: true
+      rules:
+      - {rise_pct: 0.5, reduce_qty: 1}
+      - {rise_pct: 1.0, reduce_qty: 2}
+      - {rise_pct: 1.5, reduce_qty: 3}
+      - {rise_pct: 2.0, reduce_qty: 4}
     protection:
       enabled: true
       vxn_threshold: 30.0
@@ -118,6 +125,7 @@ strategy:
   assignment:
     max_held_stock_lots: 2
     always_roll_within_dte: 5
+    hold_instead_of_roll_itm_pct: 0.02
 ibkr:
   host: 127.0.0.1
   client_id: 7
