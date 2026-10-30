@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import MagicMock, AsyncMock
 from datetime import datetime
 from strategy.roll_finder import RollFinder
+from broker.market_data import MarketData
+from test_market_data import fake_ib
 
 class TestRollFinder(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -39,7 +41,8 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
     async def test_find_best_roll_success(self):
         """Should find a roll candidate if conditions met."""
         # Setup: Current Position
-        current_contract = MagicMock()
+        from ib_insync import Option
+        current_contract = Option('QQQ', '20231210', 100, 'P', 'SMART', conId=123)
         current_contract.lastTradeDateOrContractMonth = '20231210' # Current Expiry
         current_contract.strike = 100
         current_contract.symbol = 'QQQ'
@@ -91,7 +94,14 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
                 ticker.ask = 0.0
             return ticker
         
-        self.mock_feed.ib.reqMktData.side_effect = side_effect_reqMktData
+        def prices(contract):
+            if contract.conId == 123:
+                return {'bid': .95, 'ask': 1.05}
+            ticker = side_effect_reqMktData(contract)
+            return {'bid': ticker.bid, 'ask': ticker.ask}
+        self.mock_feed.ib = fake_ib(prices)
+        self.mock_feed.ib.reqContractDetailsAsync = AsyncMock(return_value=[mock_detail_97, mock_detail_98])
+        self.mock_feed.market_data = MarketData(self.mock_feed.ib)
  
         # Run Test
         result = await self.roll_finder.find_best_roll(current_contract, current_price=98)
@@ -100,6 +110,8 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         # We expect strike 97 because strike 98 (highest / checked first) does not yield net credit,
         # while strike 97 does.
         self.assertEqual(result['candidate'].strike, 97)
+        self.assertFalse(self.mock_feed.market_data.entries)
+        self.assertEqual(self.mock_feed.ib.cancelMktData.call_count, 3)
 
     def test_format_report_with_diagnostics(self):
         result = {

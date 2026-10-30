@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import yaml
 import sys
@@ -129,6 +130,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     f"{tz_msg}")
         
         async def get_positions():
+            async with connector.market_data.scope() as lease:
+                return await get_positions_impl(lease)
+
+        async def get_positions_impl(lease):
             if not connector.is_connected():
                 return "❌ IBKR Disconnected"
             
@@ -165,7 +170,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     else:
                         contract_copy.exchange = 'SMART'
                     try:
-                        tickers[contract.conId] = connector.ib.reqMktData(contract_copy, '', False, False)
+                        tickers[contract.conId] = await lease.get(contract_copy)
                     except Exception:
                         pass
 
@@ -486,6 +491,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             
             # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
+            held_ids = {p.contract.conId for p in positions if p.position}
+            keep = [key for key, (quote, _) in connector.market_data.entries.items()
+                    if quote.contract.conId in held_ids]
+            connector.market_data.release('positions', keep=keep)
             
             # Log/Notify positions on change
             # Format explicitly here for consistency with bot
@@ -601,7 +610,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             for pos in underlying_opt_positions:
                 contract = pos.contract
                 contract.exchange = 'SMART'
-                opt_ticker = connector.ib.reqMktData(contract, '', False, False)
+                opt_ticker = await connector.market_data.get(contract, 'positions')
                 positions_data[contract.conId] = {
                     'pos': pos,
                     'ticker': opt_ticker
@@ -623,7 +632,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         multiplier = 100.0
                 
                 avg_price = pos.avgCost / multiplier
-                current_delta = ticker.modelGreeks.delta if ticker.modelGreeks else 0.0
+                if not math.isfinite(ticker.marketPrice()) or ticker.marketPrice() <= 0:
+                    continue
+                current_delta = ticker.modelGreeks.delta if ticker.modelGreeks and ticker.modelGreeks.delta is not None else math.nan
                 
                 resolved_positions.append({
                     'pos': pos,
@@ -854,6 +865,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
                             roll_result = await roll_finder.find_best_roll(clean_contract, underlying_price, exclude_con_ids=exclude_con_ids)
                             roll_candidate = roll_result['candidate']
+                            if roll_result.get('error'):
+                                logger.warning("Roll skipped: %s", roll_result['error'])
+                                break
 
                             # Searching market data can take long enough to cross
                             # the cutoff. Never execute or force-close as a roll
@@ -894,6 +908,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                                 
                                 trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty)
                                 
+                                if trade_roll is None:
+                                    logger.warning("Roll not submitted; leaving position unchanged.")
+                                    break
                                 is_filled = executor.is_filled(trade_roll, qty)
                                 audit_logger.log_trade(
                                     'ROLL_COMBO', f"{clean_contract.localSymbol}->{roll_candidate.localSymbol}", qty, 
@@ -947,7 +964,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     if idx in dip_state['triggered']:
                         continue
                         
-                    if drop_pct >= rule['drop_pct']:
+                    if drop_pct is not None and drop_pct >= rule['drop_pct']:
                         adjusted_max_pos = strategy.get_dip_sell_limit(
                             vxn_value, rule, current_stock_lots
                         )
@@ -1154,6 +1171,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
         await asyncio.sleep(5)
         return True
     finally:
+        connector.disconnect()
         # Don't shutdown bot here. Just clear callbacks if needed, or let next session overwrite them.
         # Clearing callbacks is good practice to avoid calling dead objects.
         if bot:

@@ -4,6 +4,29 @@ An automated trading bot for implementing a Short Put options strategy on a conf
 
 ## Features
 
+### Market data lifecycle
+
+All streaming quotes share a connection-scoped subscription manager. The underlying
+and volatility index stay subscribed; position monitoring retains held options.
+Telegram queries, executions and roll searches borrow subscriptions and release
+them on completion or exceptions. Roll scanning retains only the closing leg and
+one candidate at a time. The default active-subscription limit is 80.
+
+This caches subscriptions, **not daily prices or daily percentage changes**.
+Bid, ask, last and model Greeks expire independently after 60 seconds without a
+corresponding update. Previous close is accepted only when received on the current
+New York calendar date. A later request renews expired/day-old subscriptions;
+disconnects and TWS connectivity-loss events invalidate old quotes.
+
+Missing quotes skip automated price-dependent actions: stock sales no longer use
+previous close, and rolls no longer submit static fallback prices. Incomplete roll
+quotes leave the old position unchanged instead of forcing a close. Missing quotes
+can therefore delay protective actions as well as entries. Explicit manual flatten
+remains a market-order command. Paper-account delayed data remains supported;
+the 60-second limit measures receipt freshness, not exchange-time latency.
+
+### Strategy and controls
+
 - **Short Put Strategy**: Automatically sells Put options based on volatility levels (e.g. QQQ/VXN).
 - **Configurable Symbol**: Easily switch underlying asset and volatility index in `config.yaml`.
 - **Assignment Protection**:

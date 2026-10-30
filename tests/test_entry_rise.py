@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from ib_insync import Ticker, Trade, Option, LimitOrder, OrderStatus
 from broker.data_feed import DataFeed
+from test_market_data import fake_ib
 from strategy.entry_policy import rise_reduction, pending_entry_quantity
 from strategy.signal import SignalGenerator
 
@@ -62,17 +63,16 @@ class TestEntryRise(unittest.TestCase):
 
 class TestEntryMarketData(unittest.IsolatedAsyncioTestCase):
     async def test_missing_close_and_exact_boundary(self):
-        connector = SimpleNamespace(ib=MagicMock())
-        connector.ib.qualifyContractsAsync = AsyncMock()
+        connector = SimpleNamespace(ib=fake_ib({'last': 100.5, 'close': 100}))
         feed = DataFeed(connector, {'symbol': {'underlying': 'QQQ', 'volatility_index': 'VXN',
                                              'exchange': 'SMART', 'currency': 'USD'}})
-        ticker = Ticker(last=100.5, close=100)
-        connector.ib.reqMktData.return_value = ticker
         self.assertEqual(await feed.get_underlying_daily_change_pct(100.5), 0.5)
-        ticker.close = float('nan')
+        quote = await feed.market_data.get(feed.underlying_contract, 'core')
+        quote.ticker.close = float('nan')
         with patch('broker.data_feed.asyncio.sleep', new_callable=AsyncMock):
             self.assertIsNone(await feed.get_underlying_daily_change_pct(100.5))
         self.assertIsNone(await feed.get_underlying_daily_change_pct(0))
+        feed.market_data.clear()
         # A prior close by itself must not qualify as an entry quote.
         self.assertNotEqual(feed._extract_price(Ticker(close=100)), 100)
         self.assertEqual(feed._extract_price(Ticker(close=100), True), 100)

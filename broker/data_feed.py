@@ -1,3 +1,4 @@
+from broker.market_data import for_connector
 import asyncio
 import math
 import logging
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta
 class DataFeed:
     def __init__(self, connector, config):
         self.ib = connector.ib
+        self.market_data = for_connector(connector)
         self.config = config
         self.logger = logging.getLogger(__name__)
         
@@ -58,8 +60,14 @@ class DataFeed:
 
     async def get_market_price(self, contract, allow_previous_close=False):
         """Fetch real-time or delayed price; previous-close fallback is opt-in."""
-        await self.ib.qualifyContractsAsync(contract)
-        ticker = self.ib.reqMktData(contract, '', False, False)
+        async with self.market_data.scope() as lease:
+            if contract is self.underlying_contract or contract is self.vol_contract:
+                ticker = await self.market_data.get(contract, 'core')
+            else:
+                ticker = await lease.get(contract)
+            return await self._wait_price(ticker, contract, allow_previous_close)
+
+    async def _wait_price(self, ticker, contract, allow_previous_close):
         
         start_time = datetime.now()
         while True:
@@ -98,24 +106,9 @@ class DataFeed:
 
     async def get_underlying_daily_drop_pct(self):
         """Calculates percentage drop from previous close. Positive value means DROP (e.g. 1.5 = -1.5%)."""
-        self.ib.qualifyContracts(self.underlying_contract)
-        ticker = self.ib.reqMktData(self.underlying_contract, '', False, False)
-        
-        # Wait for price and close
-        start_time = datetime.now()
-        while ticker.marketPrice() != ticker.marketPrice() or not ticker.close: 
-             if (datetime.now() - start_time).seconds > 5:
-                 return 0.0 # Timeout or Data Unavailable
-             await asyncio.sleep(0.1)
-             
-        current = ticker.marketPrice()
-        prev_close = ticker.close
-        
-        if not prev_close or prev_close == 0:
-            return 0.0
-            
-        change = (current - prev_close) / prev_close
-        return -change * 100.0
+        current = await self.get_underlying_price()
+        change = await self.get_underlying_daily_change_pct(current)
+        return -change if change is not None else None
 
     async def get_underlying_daily_change_pct(self, current_price):
         """Percentage points vs previous close; None means unavailable.
@@ -125,8 +118,7 @@ class DataFeed:
         """
         if not math.isfinite(current_price) or current_price <= 0:
             return None
-        await self.ib.qualifyContractsAsync(self.underlying_contract)
-        ticker = self.ib.reqMktData(self.underlying_contract, '', False, False)
+        ticker = await self.market_data.get(self.underlying_contract, 'core')
         for _ in range(20):
             previous_close = getattr(ticker, 'close', float('nan'))
             if previous_close is not None and math.isfinite(previous_close) and previous_close > 0:
@@ -142,7 +134,7 @@ class DataFeed:
         2. Query contracts directly for that date.
         3. If fail, fallback to scanning option parameters for the next best date.
         """
-        self.ib.qualifyContracts(self.underlying_contract)
+        self.underlying_contract = await self.market_data.qualify(self.underlying_contract)
         today = datetime.now().date()
         
         # --- Attempt 1: Direct Target Date Query (Range Scan) ---

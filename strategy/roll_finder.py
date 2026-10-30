@@ -1,4 +1,5 @@
 import logging
+import math
 import asyncio
 from datetime import datetime, timedelta
 
@@ -9,6 +10,11 @@ class RollFinder:
         self.logger = logging.getLogger(__name__)
 
     async def find_best_roll(self, current_contract, current_price, target_credit=None, exclude_con_ids=None):
+        async with self.feed.market_data.scope() as lease:
+            async with self.feed.market_data.scope() as candidate_lease:
+                return await self._find_best_roll(lease, candidate_lease, current_contract, current_price, target_credit, exclude_con_ids)
+
+    async def _find_best_roll(self, lease, candidate_lease, current_contract, current_price, target_credit=None, exclude_con_ids=None):
         """
         Finds the best contract to roll into using MID prices for comparison.
         Uses target_credit as the minimum net credit filter (positive=credit required, negative=loss tolerated).
@@ -32,9 +38,9 @@ class RollFinder:
         }
 
         # 1. Get cost to close current position
-        ticker = self.feed.ib.reqMktData(current_contract, '', False, False)
+        ticker = await lease.get(current_contract)
         start_time = datetime.now()
-        while ticker.ask != ticker.ask: # Wait for ask (NaN check)
+        while not (math.isfinite(ticker.bid) and math.isfinite(ticker.ask) and 0 < ticker.bid <= ticker.ask):
             if (datetime.now() - start_time).seconds > 5:
                 self.logger.warning(f"Timeout waiting for price on {current_contract.localSymbol}")
                 result['error'] = 'Timeout getting close cost (5s)'
@@ -42,7 +48,7 @@ class RollFinder:
             await asyncio.sleep(0.1)
         
         close_ask = ticker.ask
-        close_bid = ticker.bid if ticker.bid == ticker.bid else close_ask  # fallback if bid is NaN
+        close_bid = ticker.bid
         close_mid = round((close_bid + close_ask) / 2, 2)
         
         if close_mid <= 0:
@@ -123,10 +129,10 @@ class RollFinder:
                 
                 is_excluded = (cand.conId and cand.conId in exclude_con_ids) or cand.localSymbol in exclude_con_ids
                 
-                cand_ticker = self.feed.ib.reqMktData(cand, '', False, False)
+                cand_ticker = await candidate_lease.get(cand)
                 
                 w_start = datetime.now()
-                while cand_ticker.bid != cand_ticker.bid:
+                while not (math.isfinite(cand_ticker.bid) and math.isfinite(cand_ticker.ask) and 0 < cand_ticker.bid <= cand_ticker.ask):
                         if (datetime.now() - w_start).seconds > 3:
                             break
                         await asyncio.sleep(0.1)
@@ -134,6 +140,8 @@ class RollFinder:
                 cand_bid = cand_ticker.bid if cand_ticker.bid == cand_ticker.bid and cand_ticker.bid > 0 else None
                 cand_ask = cand_ticker.ask if cand_ticker.ask == cand_ticker.ask and cand_ticker.ask > 0 else None
                 
+                candidate_lease.release()
+
                 entry = {
                     'symbol': cand.localSymbol,
                     'expiry': target_str,
@@ -145,8 +153,14 @@ class RollFinder:
                     'status': 'NO_DATA',
                 }
                 
-                # Calculate mid price
-                if cand_bid is not None:
+                # Refresh the close leg too: a multi-expiry scan can be lengthy.
+                if not (math.isfinite(ticker.bid) and math.isfinite(ticker.ask) and 0 < ticker.bid <= ticker.ask):
+                    result['error'] = 'Close quote expired during roll search'
+                    return result
+                close_mid = round((ticker.bid + ticker.ask) / 2, 2)
+                result.update(close_bid=ticker.bid, close_ask=ticker.ask, close_cost=close_mid)
+                # Calculate mid price only with a complete, non-crossed quote.
+                if cand_bid is not None and cand_ask is not None and cand_bid <= cand_ask:
                     if cand_ask is not None:
                         entry['mid'] = round((cand_bid + cand_ask) / 2, 2)
                     else:
@@ -168,6 +182,8 @@ class RollFinder:
                 
                 result['checked'].append(entry)
         
+        if any(item['status'] == 'NO_DATA' for item in result['checked']):
+            result['error'] = 'Incomplete candidate market data; do not force-close'
         self.logger.warning("No suitable roll candidate found.")
         return result
 

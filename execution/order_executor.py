@@ -1,3 +1,4 @@
+from broker.market_data import for_connector
 import asyncio
 import logging
 from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg, TagValue
@@ -6,6 +7,7 @@ import math
 class OrderExecutor:
     def __init__(self, connector, config):
         self.ib = connector.ib
+        self.market_data = for_connector(connector)
         self.config = config
         self.logger = logging.getLogger(__name__)
         
@@ -43,26 +45,30 @@ class OrderExecutor:
         return filled >= float(expected_quantity)
 
     async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None):
+        async with self.market_data.scope() as lease:
+            return await self._place_order(lease, contract, action, quantity, limit_price, algo_params)
+
+    async def _place_order(self, lease, contract, action, quantity, limit_price=None, algo_params=None):
         """
         Places a limit order with smart chasing logic (Passive -> Aggressive).
         """
-        self.ib.qualifyContracts(contract)
+        contract = await self.market_data.qualify(contract)
         
         # --- Handle Stock Assignment Sell specifically ---
         # 针对正股行权后的卖出，使用 OutsideRth=True 允许盘前盘后执行
         if contract.secType == 'STK' and action == 'SELL':
              # Request market data
-             ticker = self.ib.reqMktData(contract, '', False, False)
+             ticker = await lease.get(contract)
              # Wait for data (up to 2s)
              for _ in range(20):
-                 if ticker.last > 0 or ticker.bid > 0 or ticker.close > 0:
+                 if ticker.last > 0 or ticker.bid > 0:
                      break
                  await asyncio.sleep(0.1)
 
-             # Determine Price Priority: Last -> Bid -> Close
-             price = ticker.last if ticker.last > 0 else (ticker.bid if ticker.bid > 0 else ticker.close)
+             # Determine Price Priority: Last -> Bid
+             price = ticker.last if ticker.last > 0 else ticker.bid
              
-             if not price or price <= 0:
+             if not math.isfinite(price) or price <= 0:
                  self.logger.error(f"Cannot determine valid price for {contract.symbol}. Aborting auto-sell.")
                  return None
 
@@ -86,13 +92,13 @@ class OrderExecutor:
 
         # --- Standard Option Logic (Smart Chasing) ---
         # 1. Get Market Data
-        ticker = self.ib.reqMktData(contract, '', False, False)
+        ticker = await lease.get(contract)
         for _ in range(20): 
             if (ticker.bid and ticker.bid > 0) and (ticker.ask and ticker.ask > 0):
                 break
             await asyncio.sleep(0.1)
             
-        valid_quote = (ticker.bid and ticker.bid > 0 and ticker.ask and ticker.ask > 0)
+        valid_quote = (math.isfinite(ticker.bid) and math.isfinite(ticker.ask) and 0 < ticker.bid <= ticker.ask)
 
         if not valid_quote:
             self.logger.warning(f"No valid quotes for {contract.localSymbol}. Aborting Smart Execution.")
@@ -137,7 +143,7 @@ class OrderExecutor:
         
         # 3. Chasing Logic
         adjustment = -step if action == 'SELL' else step
-        return await self._smart_chase(trade, contract, current_price, end_price, adjustment)
+        return await self._smart_chase(trade, contract, current_price, end_price, adjustment, quotes=(ticker,))
 
     async def execute_spread(self, short_contract, long_contract, quantity):
         """
@@ -145,8 +151,8 @@ class OrderExecutor:
         Executes Leg 1 (Short Put) and Leg 2 (Long Protection Put) sequentially
         to ensure compatibility across all account types and routing.
         """
-        await self.ib.qualifyContractsAsync(short_contract)
-        await self.ib.qualifyContractsAsync(long_contract)
+        short_contract = await self.market_data.qualify(short_contract)
+        long_contract = await self.market_data.qualify(long_contract)
 
         self.logger.info(f"Executing Bull Put Spread: Leg 1 SELL {quantity}x {short_contract.localSymbol}, Leg 2 BUY {quantity}x {long_contract.localSymbol}")
         
@@ -164,6 +170,10 @@ class OrderExecutor:
         return trade_short
 
     async def execute_roll(self, close_contract, open_contract, quantity, net_credit_target=0.0):
+        async with self.market_data.scope() as lease:
+            return await self._execute_roll(lease, close_contract, open_contract, quantity, net_credit_target)
+
+    async def _execute_roll(self, lease, close_contract, open_contract, quantity, net_credit_target=0.0):
         """
         Smart Roll Execution using Combo Order.
         """
@@ -188,10 +198,10 @@ class OrderExecutor:
         
         contract.comboLegs = [leg1, leg2]
 
-        self.ib.qualifyContracts(contract)
+        # BAG contracts are identified by their legs; no qualification request.
 
         # 1. Fetch Market Data for the combo contract to determine a realistic starting price
-        ticker = self.ib.reqMktData(contract, '', False, False)
+        ticker = await lease.get(contract)
         for _ in range(50):
             if ticker.bid == ticker.bid and ticker.ask == ticker.ask: # check not nan
                 if ticker.ask > ticker.bid:
@@ -200,6 +210,7 @@ class OrderExecutor:
 
         allow_debit = abs(self.config['strategy'].get('roll', {}).get('allow_debit', 0.0))
 
+        pricing_quotes = (ticker,)
         # Pricing Logic
         if ticker.bid == ticker.bid and ticker.ask == ticker.ask and ticker.ask > ticker.bid:
             mid_price = round((ticker.bid + ticker.ask) / 2.0, 2)
@@ -215,14 +226,15 @@ class OrderExecutor:
             step = max(0.01, round(spread * 0.1, 2))
         else:
             self.logger.warning("Could not get valid bid/ask for Combo. Attempting synthetic pricing.")
-            ticker1 = self.ib.reqMktData(close_contract, '', False, False)
-            ticker2 = self.ib.reqMktData(open_contract, '', False, False)
+            ticker1 = await lease.get(close_contract)
+            ticker2 = await lease.get(open_contract)
+            pricing_quotes = (ticker1, ticker2)
             for _ in range(20):
                 if ticker1.ask == ticker1.ask and ticker2.bid == ticker2.bid and ticker1.bid == ticker1.bid and ticker2.ask == ticker2.ask:
                     break
                 await asyncio.sleep(0.1)
 
-            if ticker1.ask == ticker1.ask and ticker2.bid == ticker2.bid and ticker1.bid == ticker1.bid and ticker2.ask == ticker2.ask and (ticker1.ask - ticker2.bid) > (ticker1.bid - ticker2.ask):
+            if 0 < ticker1.bid <= ticker1.ask and 0 < ticker2.bid <= ticker2.ask and (ticker1.ask - ticker2.bid) > (ticker1.bid - ticker2.ask):
                 synthetic_ask = ticker1.ask - ticker2.bid
                 synthetic_bid = ticker1.bid - ticker2.ask
                 mid_price = round((synthetic_bid + synthetic_ask) / 2.0, 2)
@@ -233,10 +245,8 @@ class OrderExecutor:
                 step = max(0.01, round(spread * 0.1, 2))
                 self.logger.info(f"Synthetic pricing success: Ask={synthetic_ask}, Bid={synthetic_bid}")
             else:
-                self.logger.error("Could not price synthetically. Using static fallback.")
-                start_price = -0.10
-                end_price = round(allow_debit, 2)
-                step = 0.05
+                self.logger.error("No valid roll quotes. Aborting execution.")
+                return None
             
         if start_price > end_price:
             start_price = end_price
@@ -252,9 +262,9 @@ class OrderExecutor:
 
         trade = self.ib.placeOrder(contract, order)
         
-        return await self._smart_chase(trade, contract, current_price, end_price, step)
+        return await self._smart_chase(trade, contract, current_price, end_price, step, quotes=pricing_quotes)
 
-    async def _smart_chase(self, trade, contract, current_price, end_price, price_adjustment):
+    async def _smart_chase(self, trade, contract, current_price, end_price, price_adjustment, quotes=()):
         """
         Shared logic to monitor order and adjust price stepwise.
         """
@@ -280,6 +290,13 @@ class OrderExecutor:
                     self.logger.warning(f"Order ended without a fill: status={status}")
                 return trade
             
+            if not self.ib.isConnected():
+                return trade
+            if any(not math.isfinite(q.bid) or not math.isfinite(q.ask) for q in quotes):
+                self.logger.warning("Quotes expired; cancelling unfilled order instead of chasing.")
+                self.ib.cancelOrder(order)
+                return trade
+
             # Adjust Price
             new_price = round(current_price + price_adjustment, 2)
             

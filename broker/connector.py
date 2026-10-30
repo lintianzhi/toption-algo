@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from ib_insync import IB, util
+from broker.market_data import MarketData
 
 class IBConnector:
     def __init__(self, host='127.0.0.1', port=7497, client_id=1, allow_delayed_data=False):
@@ -9,6 +10,7 @@ class IBConnector:
         self.client_id = client_id
         self.allow_delayed_data = allow_delayed_data
         self.ib = IB()
+        self.market_data = MarketData(self.ib)
         self.logger = logging.getLogger(__name__)
 
     def is_paper_account(self) -> bool:
@@ -87,6 +89,7 @@ class IBConnector:
 
     def disconnect(self):
         """Disconnects from IBKR."""
+        self.market_data.clear()
         if self.ib.isConnected():
             self.ib.disconnect()
             self.logger.info("Disconnected from IBKR.")
