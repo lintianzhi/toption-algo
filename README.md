@@ -6,6 +6,27 @@ An automated trading bot for implementing a Short Put options strategy on a conf
 
 ### Market data lifecycle
 
+### Extended-hours take profit
+
+`strategy.close.take_profit.outside_rth: true` enables a separate close-only
+path outside the underlying's regular market hours. It does not require spot
+or VXN quotes. Only existing strategy short puts are eligible; protective long
+puts are left unchanged. Each option must be inside its IBKR `tradingHours`
+session, and its fresh ask must satisfy BOTH the configured minimum profit
+percentage and the strict maximum buyback price. A DAY limit BUY is submitted
+at that ask with `outsideRth=True`, without chasing. Pending orders/combos and
+fresh holdings are checked before submission to avoid duplicate closing orders.
+
+The outside-hours branch never runs entries, rolls, stop losses, time exits or
+automatic stock sales. Manual commands are unchanged. `/stop` also pauses this
+branch. Broker permissions, routing and actual extended-hours liquidity still
+determine acceptance/fills; enabling the flag cannot make an unsupported option
+tradable. Unknown sessions or missing quotes cause a skip. Submitted orders may
+remain pending until filled, cancelled or expired; a submission log is not proof
+of a fill. Validate in paper trading before deployment.
+
+### Subscription management
+
 Assignment stock sales reuse the QQQ ISLAND quote subscription while submitting
 the order through SMART. `strategy.execution.stock_quote_timeout_seconds`
 (default 10) bounds the wait for a fresh last/bid price after subscription.

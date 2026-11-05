@@ -19,6 +19,7 @@ from strategy.roll_finder import RollFinder
 from strategy.entry_policy import pending_entry_quantity, has_pending_combo
 from strategy.roll_policy import allocate_rolls
 from execution.order_executor import OrderExecutor
+from execution.extended_take_profit import ExtendedTakeProfit
 from utils.time_utils import MarketClock
 from utils.audit_logger import AuditLogger
 from utils.telegram_bot import TelegramBot
@@ -397,6 +398,7 @@ async def run_strategy_session(bot=None, suppress_alert=False):
     feed = DataFeed(connector, config)
     executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
+    extended_tp = ExtendedTakeProfit(connector, config, market_clock)
     roll_finder = RollFinder(feed, config)
     
     # Wait for market details on startup
@@ -482,6 +484,13 @@ async def run_strategy_session(bot=None, suppress_alert=False):
             # Check Logic Switch
             if not context.trading_enabled:
                 await asyncio.sleep(5)
+                continue
+
+            # Outside RTH is a separate close-only path: no VXN dependency,
+            # assignment sale, stop loss, forced expiry exit, roll or entry.
+            if not market_clock.is_market_open():
+                await extended_tp.run()
+                await asyncio.sleep(30)
                 continue
 
             # 3. Get Data

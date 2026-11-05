@@ -25,19 +25,21 @@ strategy:
     rise_reduction:
       enabled: true
       rules:
-      - {rise_pct: 0.5, reduce_qty: 1}
-      - {rise_pct: 1.0, reduce_qty: 2}
-      - {rise_pct: 1.5, reduce_qty: 3}
-      - {rise_pct: 2.0, reduce_qty: 4}
+      - {rise_pct: 0.4, reduce_qty: 1}
+      - {rise_pct: 0.8, reduce_qty: 2}
+      - {rise_pct: 1.2, reduce_qty: 3}
+      - {rise_pct: 1.6, reduce_qty: 4}
+      - {rise_pct: 2.0, reduce_qty: 5}
     dip_increase:
       enabled: true
       rules:
       - {drop_pct: 0.3, increase_qty: 1}
-      - {drop_pct: 0.5, increase_qty: 2}
-      - {drop_pct: 0.7, increase_qty: 3}
-      - {drop_pct: 1.0, increase_qty: 4}
+      - {drop_pct: 0.6, increase_qty: 2}
+      - {drop_pct: 0.9, increase_qty: 3}
+      - {drop_pct: 1.2, increase_qty: 4}
       - {drop_pct: 1.5, increase_qty: 5}
-      - {drop_pct: 2.0, increase_qty: 6}
+      - {drop_pct: 1.8, increase_qty: 6}
+      - {drop_pct: 2.1, increase_qty: 7}
     protection:
       enabled: true
       vxn_threshold: 30.0
@@ -89,6 +91,7 @@ strategy:
   close:
     take_profit:
       enabled: true
+      outside_rth: true
       min_profit_pct: 0.85
       max_price: 0.3
     stop_loss:

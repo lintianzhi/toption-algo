@@ -226,6 +226,7 @@ CATS = {
         'icon': '💰', 'name': '平仓 Close',
         'fields': [
             ('strategy.close.take_profit.enabled',              '止盈',           'bool'),
+            ('strategy.close.take_profit.outside_rth',          '盘前盘后仅止盈', 'bool'),
             ('strategy.close.take_profit.min_profit_pct',       '止盈收益率',     'float'),
             ('strategy.close.take_profit.max_price',            '止盈价格上限',   'float'),
             ('strategy.close.stop_loss.enabled',                '止损',           'bool'),
