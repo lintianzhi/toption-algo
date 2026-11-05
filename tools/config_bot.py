@@ -24,6 +24,8 @@ from telegram.ext import (
 
 # ─── Paths ───
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 CONFIG_PATH = os.path.join(BASE_DIR, 'config', 'config.yaml')
 BACKUP_DIR = os.path.join(BASE_DIR, 'config', 'backups')
 TOKEN_FILE = os.path.join(BASE_DIR, '.tokens.env')
@@ -118,12 +120,11 @@ def load_config():
                   {'rise_pct': 2.0, 'reduce_qty': 4}],
     })
     strategy.setdefault('assignment', {}).setdefault('hold_instead_of_roll_itm_pct', 0.02)
-    rules = strategy.get('dip_sell_put', {}).get('rules', [])
-    default_cap = max((rule['max_pos'] for rule in rules), default=0)
+    from strategy.entry_policy import DEFAULT_DIP_RULES
+    strategy['entry'].setdefault('dip_increase', {
+        'enabled': False, 'rules': [dict(r) for r in DEFAULT_DIP_RULES]})
     for tier in strategy.get('entry', {}).get('tiers', []):
-        tier.setdefault('max_dip_sell_qty', default_cap)
-    for rule in rules:
-        rule.pop('otm_pct', None)
+        tier.setdefault('max_sp_qty', tier['qty'])
     return cfg
 
 
@@ -184,6 +185,15 @@ CATS = {
             lambda i, r: f"#{i+1} 涨幅≥{r['rise_pct']}% → 目标减少{r['reduce_qty']}张",
         ),
     },
+    'dip_capacity': {
+        'icon': '📊', 'name': '下跌增加额度',
+        'fields': [('strategy.entry.dip_increase.enabled', '启用下跌增加额度', 'bool')],
+        'array': (
+            'strategy.entry.dip_increase.rules', '下跌额度阶梯（不累加）',
+            [('drop_pct', '跌幅阈值%', 'float'), ('increase_qty', '增加额度张数', 'int')],
+            lambda i, r: f"#{i+1} 跌幅≥{r['drop_pct']}% → 额度增加{r['increase_qty']}张",
+        ),
+    },
     'entry': {
         'icon': '📈', 'name': '开仓 Entry',
         'fields': [
@@ -196,20 +206,8 @@ CATS = {
             'strategy.entry.tiers', 'VXN 分档',
             [('vxn_min', '下限', 'float'), ('vxn_max', '上限', 'float'),
              ('qty', '手数', 'int'), ('otm_pct', 'OTM%', 'float'),
-             ('max_dip_sell_qty', '跌幅加仓总持仓上限', 'int')],
-            lambda i, t: f"#{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, Dip上限 {t.get('max_dip_sell_qty', '规则上限')}",
-        ),
-    },
-    'dip': {
-        'icon': '📉', 'name': '跌买 Dip Sell',
-        'fields': [
-            ('strategy.dip_sell_put.enabled', '启用跌买', 'bool'),
-        ],
-        'array': (
-            'strategy.dip_sell_put.rules', '跌买规则',
-            [('drop_pct', '跌幅%', 'float'), ('max_pos', '最大持仓', 'int'),
-             ('add_qty', '加仓量', 'int'), ('dte', 'DTE', 'int')],
-            lambda i, r: f"#{i+1} 跌{r['drop_pct']}% → +{r['add_qty']}手 (max {r['max_pos']}), {r['dte']}DTE",
+             ('max_sp_qty', '该VXN档最终总额度上限', 'int')],
+            lambda i, t: f"#{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, 总额度上限 {t.get('max_sp_qty', '规则上限')}",
         ),
     },
     'roll': {
@@ -405,7 +403,7 @@ def build_show_config():
     lines.append(f"📈 *Entry*  DTE={e.get('dte', '?')}")
     lines.append(f"  保护: {p_icon}  VXN≥{prot.get('vxn_threshold', '?')}  OTM {prot.get('otm_pct', '?')}")
     for i, t in enumerate(e.get('tiers', [])):
-        lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, Dip上限 {t.get('max_dip_sell_qty', '规则上限')}")
+        lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, 总额度上限 {t.get('max_sp_qty', '规则上限')}")
 
     # Dip
     rise = e.get('rise_reduction', {})
@@ -413,11 +411,9 @@ def build_show_config():
     for rule in rise.get('rules', []):
         lines.append(f"  涨幅≥{rule['rise_pct']}% → 减少{rule['reduce_qty']}张")
 
-    dip = s.get('dip_sell_put', {})
-    d_icon = '✅' if dip.get('enabled') else '❌'
-    lines.append(f"\n📉 *Dip Sell*  {d_icon}")
-    for i, r in enumerate(dip.get('rules', [])):
-        lines.append(f"  #{i+1} 跌{r['drop_pct']}% → +{r['add_qty']}手 max{r['max_pos']} {r['dte']}DTE")
+    lines.append(f"\n📊 *下跌增加额度* {'✅' if e.get('dip_increase', {}).get('enabled') else '❌'}（按剩余额度一次补齐）")
+    for rule in e.get('dip_increase', {}).get('rules', []):
+        lines.append(f"  跌幅≥{rule['drop_pct']}% → 额度增加{rule['increase_qty']}张（不累加）")
 
     # Roll
     roll = s.get('roll', {})

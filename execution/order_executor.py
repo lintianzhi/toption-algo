@@ -1,5 +1,6 @@
 from broker.market_data import for_connector
 import asyncio
+import copy
 import logging
 from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg, TagValue
 import math
@@ -15,6 +16,7 @@ class OrderExecutor:
         exec_config = config['strategy'].get('execution', {})
         self.wait_time = exec_config.get('algo_wait_seconds', 5)
         self.max_attempts = exec_config.get('max_chase_attempts', 10)
+        self.stock_quote_timeout = max(0.1, float(exec_config.get('stock_quote_timeout_seconds', 10)))
 
     @staticmethod
     def get_filled_quantity(trade):
@@ -57,11 +59,17 @@ class OrderExecutor:
         # --- Handle Stock Assignment Sell specifically ---
         # 针对正股行权后的卖出，使用 OutsideRth=True 允许盘前盘后执行
         if contract.secType == 'STK' and action == 'SELL':
-             # Request market data
-             ticker = await lease.get(contract)
-             # Wait for data (up to 2s)
-             for _ in range(20):
+             # Quote routing is independent of order routing. Match DataFeed's
+             # QQQ ISLAND subscription while retaining SMART for the sell order.
+             quote_contract = copy.copy(contract)
+             quote_contract.exchange = ('ISLAND' if contract.symbol == 'QQQ'
+                                        else self.config.get('symbol', {}).get('exchange', contract.exchange))
+             ticker = await lease.get(quote_contract)
+             deadline = asyncio.get_running_loop().time() + self.stock_quote_timeout
+             while True:
                  if ticker.last > 0 or ticker.bid > 0:
+                     break
+                 if asyncio.get_running_loop().time() >= deadline:
                      break
                  await asyncio.sleep(0.1)
 
@@ -69,7 +77,11 @@ class OrderExecutor:
              price = ticker.last if ticker.last > 0 else ticker.bid
              
              if not math.isfinite(price) or price <= 0:
-                 self.logger.error(f"Cannot determine valid price for {contract.symbol}. Aborting auto-sell.")
+                 self.logger.error(
+                     "Assignment sell NOT SUBMITTED: %s quote_exchange=%s order_exchange=%s "
+                     "last=%s bid=%s timeout=%ss. No valid fresh quote; stock remains held.",
+                     contract.symbol, quote_contract.exchange, contract.exchange,
+                     ticker.last, ticker.bid, self.stock_quote_timeout)
                  return None
 
              # Limit Price Logic:

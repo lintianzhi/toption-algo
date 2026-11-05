@@ -1,10 +1,27 @@
 import logging
 import asyncio
+import time
+from contextlib import suppress
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, ApplicationBuilder
 from telegram.request import HTTPXRequest
 
 logger = logging.getLogger(__name__)
+logging.getLogger('httpx').setLevel(logging.WARNING)
+
+
+class PollingRequest(HTTPXRequest):
+    """Track successful responses, not just Updater.running's boolean flag."""
+    def __init__(self):
+        super().__init__(connection_pool_size=1, connect_timeout=10,
+                         read_timeout=20, write_timeout=10, pool_timeout=5)
+        self.last_success = time.monotonic()
+
+    async def do_request(self, *args, **kwargs):
+        result = await super().do_request(*args, **kwargs)
+        if result[0] == 200:
+            self.last_success = time.monotonic()
+        return result
 
 class TelegramBot:
     def __init__(self, token, allowed_users):
@@ -13,6 +30,9 @@ class TelegramBot:
         self.allowed_users = set(int(uid) for uid in allowed_users if str(uid).strip())
         self.application = None
         self.running = False
+        self.poll_request = PollingRequest()
+        self.watchdog_task = None
+        self.positions_timeout = 20
         
         # Callbacks for external control (set these from main.py)
         self.get_health_callback = None      # async () -> str
@@ -36,7 +56,9 @@ class TelegramBot:
             # 增加 connect/read timeout 防止频繁超时报错
             # Explicitly use HTTPXRequest for better control if needed, but the builder methods work too.
             # Using defaults + builder methods for now as verified they exist.
-            self.application = ApplicationBuilder().token(self.token).connect_timeout(30.0).read_timeout(30.0).build()
+            self.application = (ApplicationBuilder().token(self.token)
+                                .get_updates_request(self.poll_request)
+                                .connect_timeout(10.0).read_timeout(20.0).build())
             
             # Add error handler
             self.application.add_error_handler(self._error_handler)
@@ -80,17 +102,49 @@ class TelegramBot:
              logger.info("Telegram polling started successfully.")
         except Exception as e:
              logger.error(f"Failed to start polling: {e}")
-             # 如果是因为 conflict，尝试重试或者忽略（如果是短暂的网络波动）
-             # 这里不做 pass，因为 polling 失败意味着 bot 不可用，应该让上层知晓或者记录更详细日志
+             await self.shutdown()
+             raise
         
         self.running = True
+        self.watchdog_task = asyncio.create_task(self._watch_polling())
         logger.info("Telegram Bot started.")
+
+    async def recover_polling(self):
+        """Never start a second consumer until the old one has fully stopped."""
+        updater = self.application.updater
+        if updater.running:
+            await asyncio.wait_for(updater.stop(), timeout=40)
+        await asyncio.wait_for(self.poll_request.shutdown(), timeout=10)
+        await self.poll_request.initialize()
+        await asyncio.wait_for(updater.start_polling(
+            timeout=10, drop_pending_updates=False, allowed_updates=Update.ALL_TYPES), timeout=40)
+        self.poll_request.last_success = time.monotonic()
+        logger.info('Telegram polling recovered; pending commands preserved.')
+
+    async def _watch_polling(self):
+        while self.running:
+            await asyncio.sleep(30)
+            if not self.is_running() or time.monotonic() - self.poll_request.last_success > 180:
+                logger.warning('Telegram polling stalled; restarting inbound transport.')
+                try:
+                    await self.recover_polling()
+                except Exception as exc:
+                    logger.error('Telegram polling recovery failed (%s); retrying later.', type(exc).__name__)
+                    await asyncio.sleep(30)
 
     async def shutdown(self):
         """Stops the bot."""
+        self.running = False
+        if self.watchdog_task:
+            self.watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.watchdog_task
+            self.watchdog_task = None
         if self.application:
-            await self.application.updater.stop()
-            await self.application.stop()
+            if self.application.updater.running:
+                await self.application.updater.stop()
+            if self.application.running:
+                await self.application.stop()
             await self.application.shutdown()
             self.running = False
             logger.info("Telegram Bot stopped.")
@@ -164,13 +218,19 @@ class TelegramBot:
 
     async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self._check_auth(update): return
+        logger.info('Received /positions command.')
         if self.get_positions_callback:
+            await update.message.reply_text('正在查询持仓…')
             try:
-                positions = await self.get_positions_callback()
+                positions = await asyncio.wait_for(self.get_positions_callback(), self.positions_timeout)
                 # Split message if too long (Telegram limit ~4096 chars)
                 if len(positions) > 4000:
                     positions = positions[:4000] + "\n...(truncated)"
                 await update.message.reply_text(f"📊 Positions:\n{positions}")
+                logger.info('/positions reply sent.')
+            except asyncio.TimeoutError:
+                logger.warning('/positions query timed out after %ss.', self.positions_timeout)
+                await update.message.reply_text('持仓查询超时，请稍后重试。行情或 IBKR 查询暂时不可用。')
             except Exception as e:
                 await update.message.reply_text(f"Error fetching positions: {e}")
         else:

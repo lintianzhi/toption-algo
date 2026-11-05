@@ -6,6 +6,12 @@ An automated trading bot for implementing a Short Put options strategy on a conf
 
 ### Market data lifecycle
 
+Assignment stock sales reuse the QQQ ISLAND quote subscription while submitting
+the order through SMART. `strategy.execution.stock_quote_timeout_seconds`
+(default 10) bounds the wait for a fresh last/bid price after subscription.
+Missing quotes leave the stock unsold and are logged as NOT SUBMITTED, not as
+a zero-price sale. Submitted-order audit records do not imply a fill.
+
 All streaming quotes share a connection-scoped subscription manager. The underlying
 and volatility index stay subscribed; position monitoring retains held options.
 Telegram queries, executions and roll searches borrow subscriptions and release
@@ -120,17 +126,36 @@ underlying and VXN. If no usable quote arrives before timeout, the read returns
 0 and the strategy skips that cycle. This disables previous-close fallback;
 it does not add quote-age validation or disable delayed data.
 
-Ordinary entry supports `strategy.entry.rise_reduction.enabled` and a `rules`
-list of `{rise_pct, reduce_qty}`. Thresholds are percentage points relative to
-the previous close (0.5 means +0.5%). The highest reached threshold applies:
-+0.5/+1/+1.5/+2% reduce the VXN target by 1/2/3/4 contracts respectively.
-The available quantity is `max(0, VXN target - reduction - stock lots - short puts
-- pending put sells)`. Falling back below a threshold restores capacity
-immediately; there is no daily high-water mark or forced liquidation.
-Missing current price/previous close skips ordinary entry while enabled.
-Dip Sell rules are unaffected. Pending combo orders temporarily defer ordinary
-entry to avoid counting incomplete rolls incorrectly. Config Bot has an
-上涨扣减 Entry menu; legacy configs omit/disable this feature until enabled.
+### Unified SP capacity
+
+Ordinary and dip entries now use one target:
+`max(0, min(VXN base + dip increment - rise reduction, tier.max_sp_qty))`.
+Available new contracts subtract held short puts, remaining pending put sells,
+and assigned long stock shares / 100, rounded down to whole option contracts.
+Protective long puts do not consume SP capacity. Pending combos defer all entries.
+
+`entry.dip_increase.rules` holds `{drop_pct, increase_qty}` thresholds.
+The initial drops 0.3/0.4/0.5/0.6/0.7/1/2/3% grant 1/1/2/2/3/3/4/4 extra
+slots. Only the highest reached threshold applies; increments never accumulate.
+`entry.dip_increase.enabled` controls this feature. Existing rise reduction remains
+0.5/1/1.5/2% → minus 1/2/3/4 slots. Both use current change versus previous close.
+
+Remove the entire old `dip_sell_put` block and rename tier
+`max_dip_sell_qty` to `max_sp_qty`. Both ordinary and dip entries use
+`entry.dte`. Deploy the updated configuration together with the code.
+
+There is a single opening path per loop. One order fills the entire available
+capacity; there is no per-order quantity limit or daily per-tier trigger state.
+Partially filled orders still reserve their remaining quantity, so later loops
+cannot submit that reserved quantity again. Falling targets do not
+force liquidation; rising targets can restore capacity. Fresh positions, orders,
+market data, execution mode and DTE are checked again before submission.
+Ordinary entry retains its entry window; dip entry retains the position-management
+window. Strike OTM, protection, close and roll policies are unchanged.
+Missing daily-change data prevents entries when either adjustment is enabled.
+
+Config Bot exposes a 下跌增加额度 menu (switch and thresholds), plus the
+VXN tier's final total cap.
 
 `strategy.assignment.hold_instead_of_roll_itm_pct` (default `0.02`) exempts
 deep ITM short puts within `always_roll_within_dte` from forced rolling, up to
@@ -139,16 +164,6 @@ ITM is `(strike - spot) / strike`; equality qualifies. Earlier expirations get
 capacity first, shared with distant positions. Excess quantities still roll.
 This exemption only affects forced rolls: 0DTE exits and independently enabled
 stop-loss/take-profit rules remain active. It does not automatically sell calls.
-
-Dip-sell entries use the current volatility tier's `entry.tiers[].otm_pct`
-for the short-put strike; dip rules only set the drop trigger, quantity,
-`max_pos`, and DTE. Protective long puts retain their separate protection OTM.
-The effective dip position cap is
-`max(0, min(rule.max_pos, tier.max_dip_sell_qty) - held_stock_lots)`.
-Existing short puts and pending sells count toward that cap. This is a total
-position limit for dip entries, not an additional order quantity or the normal
-entry target `qty`. The initial tier caps are 16; customize them per tier in
-Config Bot. Older configs without this field retain their rule limits.
 
 1. Ensure TWS/Gateway is running and logged in.
 2. Start the bot:

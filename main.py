@@ -22,6 +22,7 @@ from execution.order_executor import OrderExecutor
 from utils.time_utils import MarketClock
 from utils.audit_logger import AuditLogger
 from utils.telegram_bot import TelegramBot
+from utils.positions_summary import format_entry_summary
 
 # Load config
 def load_config(path='config/config.yaml'):
@@ -64,13 +65,12 @@ class SessionContext:
     def __init__(self):
         self.trading_enabled = True
 
-async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
+async def run_strategy_session(bot=None, suppress_alert=False):
     """
     Runs a single session of the strategy.
     Args:
         bot: An initialized TelegramBot instance (optional).
         suppress_alert: If True, suppresses startup connection alerts.
-        dip_state: Dict tracking daily trigger state {'date': date, 'triggered': set()}.
     Returns: Status (True/False/String) indicating restart behavior.
     """
     logger = logging.getLogger('Main')
@@ -139,6 +139,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
             
             # Fetch Market Data for Header
             market_header = ""
+            price, vxn, daily_change = None, None, None
             if feed:
                 try:
                     price = await feed.get_underlying_price()
@@ -148,6 +149,12 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     market_header = f"📉 Market: {symbol}={price:.2f} | {vol_idx}={vxn:.2f}\n"
                 except Exception:
                     pass
+
+                if price is not None and math.isfinite(price) and price > 0:
+                    try:
+                        daily_change = await feed.get_underlying_daily_change_pct(price)
+                    except Exception:
+                        logger.warning('Positions summary: daily change unavailable.')
 
             try:
                 positions = await asyncio.wait_for(connector.ib.reqPositionsAsync(), timeout=5.0)
@@ -278,7 +285,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
 
             divider = "──────────────────────\n"
             pos_text = "\n".join(lines) if lines else "No open positions."
-            return f"{market_header}{daily_pnl_line}{divider}{pos_text}"
+            entry_summary = format_entry_summary(config, price, vxn, daily_change, active_positions)
+            return f"{market_header}{daily_pnl_line}{entry_summary}{divider}{pos_text}"
 
         async def stop_logic():
             context.trading_enabled = False
@@ -557,15 +565,25 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         
                         trade = await executor.place_order(sell_contract, 'SELL', excess_qty)
                         
-                        trace_id = str(uuid.uuid4())
-                        audit_logger.log_trade(
-                            'CLOSE_ASSIGNMENT', sell_contract.localSymbol, excess_qty, trade.order.lmtPrice if trade else 0,
-                            "Assigned Stock - Auto Sell Excess", {'reason': 'assignment_protection', 'excess_qty': excess_qty}, trace_id=trace_id
-                        )
-                        if trade: audit_logger.log_execution(trace_id, trade)
-                            
-                        logger.info(f"Placed sell order: {trade}")
-                        if bot and trade: await bot.send_message(f"Placed Assignment Sell Order: {trade.orderStatus.status}", level='INFO')
+                        if trade is None:
+                            logger.warning("Assignment sell NOT SUBMITTED: %s shares of %s remain held; will retry next cycle.",
+                                           excess_qty, underlying_symbol)
+                            if bot:
+                                await bot.send_message(f"正股自动卖出未提交：{underlying_symbol} {excess_qty}股，暂无有效报价，等待下一轮重试。", level='WARNING')
+                        else:
+                            trace_id = str(uuid.uuid4())
+                            audit_logger.log_trade(
+                                'CLOSE_ASSIGNMENT', trade.contract.localSymbol or underlying_symbol,
+                                excess_qty, trade.order.lmtPrice,
+                                "Assigned Stock - Sell Order Submitted (not necessarily filled)",
+                                {'reason': 'assignment_protection', 'excess_qty': excess_qty,
+                                 'order_status': trade.orderStatus.status}, trace_id=trace_id
+                            )
+                            if executor.has_fill(trade):
+                                audit_logger.log_execution(trace_id, trade)
+                            logger.info("Assignment sell order submitted: status=%s", trade.orderStatus.status)
+                            if bot:
+                                await bot.send_message(f"Placed Assignment Sell Order: {trade.orderStatus.status}", level='INFO')
                     except Exception as e:
                         logger.error(f"Failed to sell assigned stock: {e}")
                         if bot: await bot.send_message(f"FAILED to sell assigned stock: {e}", level='ALERT')
@@ -952,110 +970,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                                     audit_logger.log_execution(trace_id, trade)
                                 break
 
-            # 6. Check DIP SELL PUT Signal
-            dip_config = config['strategy'].get('dip_sell_put', {})
-            if dip_config.get('enabled') and is_market_active and dip_state is not None:
-                current_sp_qty = sum(abs(p.position) for p in underlying_opt_positions)
-                
-                # Get Drop %
-                drop_pct = await feed.get_underlying_daily_drop_pct()
-                
-                for idx, rule in enumerate(dip_config.get('rules', [])):
-                    if idx in dip_state['triggered']:
-                        continue
-                        
-                    if drop_pct is not None and drop_pct >= rule['drop_pct']:
-                        adjusted_max_pos = strategy.get_dip_sell_limit(
-                            vxn_value, rule, current_stock_lots
-                        )
-                        if current_sp_qty < adjusted_max_pos:
-
-                            max_add_qty = min(adjusted_max_pos - current_sp_qty, rule['add_qty'])
-                            # Trigger!
-                            dip_signal = strategy.get_dip_sell_signal(underlying_price, vxn_value, rule, max_add_qty)
-                            
-                            logger.info(f"DIP SELL Triggered: {dip_signal}")
-                            
-                            target_dte = dip_signal['dte']
-                            target_strike = dip_signal['strike']
-                            qty = dip_signal['qty']
-                            
-                            chain = await feed.get_option_chain(target_dte)
-                            puts = [c for c in chain if c.right == 'P']
-                            if not puts:
-                                logger.warning(f"No puts found for Dip Sell DTE={target_dte}")
-                                continue
-
-                            best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
-                            
-                            long_strike = dip_signal.get('long_strike')
-                            long_contract = None
-                            if long_strike:
-                                long_contract = await feed.get_option_contract_by_strike(best_contract.lastTradeDateOrContractMonth, long_strike, right='P')
-
-                            if long_contract:
-                                msg = f"📉 DIP SELL (Spread): Sell {qty}x Bull Put Spread ({best_contract.localSymbol} / {long_contract.localSymbol}, Drop {drop_pct:.2f}%)"
-                            else:
-                                msg = f"📉 DIP SELL: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike}, DTE {target_dte}, Drop {drop_pct:.2f}%)"
-                            
-                            logger.info(msg)
-                            if bot: await bot.send_message(msg, level='INFO')
-                            
-                            # Pre-flight Check (Fresh Positions + Open Orders)
-                            fresh_positions = await connector.ib.reqPositionsAsync()
-                            fresh_opt_pos = [
-                                p for p in fresh_positions
-                                if p.contract.symbol == underlying_symbol
-                                and p.contract.secType == 'OPT'
-                                and p.contract.right == 'P'
-                                and p.position < 0
-                            ]
-                            fresh_qty = sum(abs(p.position) for p in fresh_opt_pos)
-                            
-                            open_orders_req = await connector.ib.reqOpenOrdersAsync()
-                            pending_qty = 0
-                            for o in open_orders_req:
-                                if o.contract.symbol == underlying_symbol and o.contract.secType == 'OPT' and o.order.action == 'SELL':
-                                    pending_qty += (o.order.totalQuantity - o.order.filledQuantity)
-
-                            total_exposure = fresh_qty + pending_qty
-                            fresh_stock_lots = int(sum(
-                                p.position for p in fresh_positions
-                                if p.contract.symbol == underlying_symbol
-                                and p.contract.secType == 'STK'
-                            ) // 100)
-                            adjusted_max_pos = strategy.get_dip_sell_limit(
-                                vxn_value, rule, fresh_stock_lots
-                            )
-                            
-                            if total_exposure + max_add_qty > adjusted_max_pos:
-                                logger.warning(f"Dip Sell Skipped: Max Exposure Reached ({fresh_qty} Pos + {pending_qty} Pending + {max_add_qty} > {adjusted_max_pos})")
-                                continue
-
-                            # Execute
-                            trace_id = str(uuid.uuid4())
-                            if long_contract:
-                                trade = await executor.execute_spread(best_contract, long_contract, qty)
-                                symbol_desc = f"{best_contract.localSymbol}/{long_contract.localSymbol}"
-                            else:
-                                trade = await executor.place_order(best_contract, 'SELL', qty)
-                                symbol_desc = best_contract.localSymbol
-                            
-                            if trade and executor.has_fill(trade):
-                                # A partial fill still consumes this daily dip
-                                # trigger; the next loop reconciles actual size.
-                                dip_state['triggered'].add(idx)
-                                
-                                audit_logger.log_trade(
-                                    'OPEN_DIP', symbol_desc, qty, trade.order.lmtPrice,
-                                    dip_signal['reason'], dip_signal.get('context'), trace_id=trace_id
-                                )
-                                audit_logger.log_execution(trace_id, trade)
-                            else:
-                                if bot: await bot.send_message(f"Dip Sell Order Failed for {symbol_desc}", level='ALERT')
-
             # 7. Check Entry Signal (Only if Market Active)
-            if is_market_active and market_clock.can_trade_entry():
+            if is_market_active:
                 # Check for pending entry orders first to avoid duplicates
                 # We specifically check for open SELL orders on Puts
                 open_orders_req = await connector.ib.reqOpenOrdersAsync()
@@ -1071,8 +987,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 if underlying_price <= 0 or vxn_value <= 0:
                     await asyncio.sleep(60)
                     continue
-                if config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False):
+                if (config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False)
+                        or config['strategy']['entry'].get('dip_increase', {}).get('enabled', False)):
                     daily_change_pct = await feed.get_underlying_daily_change_pct(underlying_price)
+                entry_positions = await connector.ib.reqPositionsAsync()
+                underlying_opt_positions = [
+                    p for p in entry_positions if p.contract.symbol == underlying_symbol
+                    and p.contract.secType == 'OPT' and p.contract.right == 'P' and p.position < 0]
+                current_stock_lots = max(0, sum(
+                    p.position for p in entry_positions if p.contract.symbol == underlying_symbol
+                    and p.contract.secType == 'STK')) / 100
                 entry_signal = strategy.check_entry_signal(
                     underlying_price, vxn_value, underlying_opt_positions, 
                     current_stock_lots=current_stock_lots,
@@ -1080,6 +1004,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                 )
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
+                    if entry_signal['entry_mode'] == 'normal' and not market_clock.can_trade_entry():
+                        await asyncio.sleep(60)
+                        continue
                     logger.info(f"Entry Signal: {entry_signal}")
                     
                     target_dte = entry_signal['dte']
@@ -1119,16 +1046,17 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     fresh_orders = await connector.ib.reqOpenOrdersAsync()
                     if has_pending_combo(fresh_orders, underlying_symbol):
                         continue
-                    fresh_stock_lots = int(sum(
+                    fresh_stock_lots = max(0, sum(
                         p.position for p in fresh_positions
                         if p.contract.symbol == underlying_symbol and p.contract.secType == 'STK'
-                    ) // 100)
+                    )) / 100
                     fresh_price = await feed.get_underlying_price(allow_previous_close=False)
                     fresh_vxn = await feed.get_vxn()
                     if fresh_price <= 0 or fresh_vxn <= 0:
                         continue
                     fresh_change = None
-                    if config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False):
+                    if (config['strategy']['entry'].get('rise_reduction', {}).get('enabled', False)
+                        or config['strategy']['entry'].get('dip_increase', {}).get('enabled', False)):
                         fresh_change = await feed.get_underlying_daily_change_pct(fresh_price)
                     refreshed_signal = strategy.check_entry_signal(
                         fresh_price, fresh_vxn, fresh_opt_positions,
@@ -1139,11 +1067,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                         logger.info('Entry skipped after exposure/market re-check.')
                         continue
                     if (refreshed_signal['strike'] != target_strike or
-                            refreshed_signal.get('long_strike') != long_strike):
+                            refreshed_signal.get('long_strike') != long_strike or
+                            refreshed_signal['dte'] != target_dte or
+                            refreshed_signal['entry_mode'] != entry_signal['entry_mode']):
                         logger.info('Entry deferred: strike changed during contract selection.')
                         continue
                     qty = min(qty, refreshed_signal['qty'])
                     entry_signal = refreshed_signal
+                    if (not market_clock.can_manage_positions() or
+                            (entry_signal['entry_mode'] == 'normal' and not market_clock.can_trade_entry())):
+                        continue
                     logger.info('Entry pre-flight: %s; submitting %s', entry_signal['reason'], qty)
                     
                     trace_id = str(uuid.uuid4())
@@ -1156,7 +1089,7 @@ async def run_strategy_session(bot=None, suppress_alert=False, dip_state=None):
                     
                     if trade and executor.has_fill(trade):
                         audit_logger.log_trade(
-                            'OPEN', symbol_desc, qty, trade.order.lmtPrice,
+                            'OPEN_DIP' if entry_signal['entry_mode'] == 'dip' else 'OPEN', symbol_desc, qty, trade.order.lmtPrice,
                             entry_signal['reason'], entry_signal.get('context'), trace_id=trace_id
                         )
                         audit_logger.log_execution(trace_id, trade)
@@ -1205,18 +1138,13 @@ async def main():
 
     logger.info("Starting Strategy Supervisor...")
     
-    dip_state = {'date': datetime.now().date(), 'triggered': set()}
     connection_alert_sent = False
     try:
         while True:
-            # Daily Reset Logic for State
-            if datetime.now().date() > dip_state['date']:
-                 logger.info("New Day: Resetting Dip Buy State.")
-                 dip_state = {'date': datetime.now().date(), 'triggered': set()}
 
             try:
                 # Pass the long-running bot instance and state to the session
-                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent, dip_state=dip_state)
+                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent)
                 
                 if status == 'CONNECT_FAIL':
                     connection_alert_sent = True

@@ -4,30 +4,6 @@ from datetime import datetime
 from strategy.signal import SignalGenerator
 
 class TestSignalGenerator(unittest.TestCase):
-    def test_dip_uses_current_tier_strike_and_rule_dte(self):
-        rule = {'drop_pct': 1, 'max_pos': 10, 'add_qty': 2, 'dte': 3,
-                'otm_pct': -0.5}  # Legacy rule field must be ignored.
-        for vxn, strike in [(19.99, 100), (20, 99), (25, 99)]:
-            with self.subTest(vxn=vxn):
-                signal = self.signal_gen.get_dip_sell_signal(100, vxn, rule, 2)
-                self.assertEqual(signal['strike'], strike)
-                self.assertEqual(signal['dte'], 3)
-                self.assertEqual(signal['qty'], 2)
-
-    def test_dip_combines_caps_and_stock_lots(self):
-        self.config['strategy']['entry']['tiers'][0]['max_dip_sell_qty'] = 4
-        self.config['strategy']['entry']['tiers'][1]['max_dip_sell_qty'] = 12
-        rule = {'max_pos': 10}
-        for vxn, stocks, cap in [(15, 0, 4), (25, 0, 10), (15, 2, 2),
-                                  (15, 5, 0), (25, 2, 8)]:
-            with self.subTest(vxn=vxn, stocks=stocks):
-                self.assertEqual(self.signal_gen.get_dip_sell_limit(vxn, rule, stocks), cap)
-        self.config['strategy']['entry']['tiers'][0]['max_dip_sell_qty'] = 0
-        self.assertEqual(self.signal_gen.get_dip_sell_limit(15, rule), 0)
-
-    def test_dip_legacy_missing_cap_preserves_rule_limit(self):
-        self.assertEqual(self.signal_gen.get_dip_sell_limit(15, {'max_pos': 10}, 2), 8)
-
     def setUp(self):
         # Base Config for testing
         self.config = {

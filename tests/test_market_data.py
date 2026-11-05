@@ -158,10 +158,55 @@ class TestMarketData(unittest.IsolatedAsyncioTestCase):
 
     async def test_stock_close_only_cannot_trigger_sale(self):
         ib = fake_ib({'close': 100})
-        executor = OrderExecutor(SimpleNamespace(ib=ib), {'strategy': {}})
+        executor = OrderExecutor(SimpleNamespace(ib=ib), {'strategy': {
+            'execution': {'stock_quote_timeout_seconds': .1}}})
         self.assertIsNone(await executor.place_order(self.contract, 'SELL', 1))
         ib.placeOrder.assert_not_called()
         self.assertFalse(executor.market_data.entries)
+
+    async def test_assignment_reuses_core_quote_but_orders_on_smart(self):
+        core = Stock('QQQ', 'ISLAND', 'USD', conId=123)
+        await self.manager.get(core, 'core')
+        await asyncio.sleep(0)
+        connector = SimpleNamespace(ib=self.ib, market_data=self.manager)
+        executor = OrderExecutor(connector, {'strategy': {}})
+        order_contract = Stock('QQQ', 'SMART', 'USD', conId=123)
+        trade = await executor.place_order(order_contract, 'SELL', 100)
+        self.assertIs(trade, self.ib.placeOrder.return_value)
+        self.ib.reqMktData.assert_called_once()
+        self.ib.cancelMktData.assert_not_called()
+        submitted, order = self.ib.placeOrder.call_args.args
+        self.assertEqual(submitted.exchange, 'SMART')
+        self.assertEqual(order_contract.exchange, 'SMART')
+        self.assertEqual(order.lmtPrice, 99.99)
+        self.assertEqual(order.totalQuantity, 100)
+        self.assertTrue(order.outsideRth)
+        self.assertEqual(order.tif, 'GTC')
+
+    async def test_assignment_waits_for_first_quote_then_releases(self):
+        ib = fake_ib()
+        original_request = ib.reqMktData.side_effect
+
+        def request(contract, *args):
+            ticker = original_request(contract, *args)
+            asyncio.get_running_loop().call_later(.2, lambda: publish(ticker, bid=100))
+            return ticker
+
+        ib.reqMktData.side_effect = request
+        executor = OrderExecutor(SimpleNamespace(ib=ib), {'strategy': {
+            'execution': {'stock_quote_timeout_seconds': 1}}})
+        await executor.place_order(Stock('QQQ', 'SMART', 'USD', conId=123), 'SELL', 100)
+        self.assertEqual(ib.reqMktData.call_args.args[0].exchange, 'ISLAND')
+        self.assertEqual(ib.placeOrder.call_args.args[0].exchange, 'SMART')
+        self.assertEqual(ib.placeOrder.call_args.args[1].lmtPrice, 99)
+        ib.cancelMktData.assert_called_once()
+        self.assertFalse(executor.market_data.entries)
+
+    async def test_assignment_does_not_force_non_qqq_to_island(self):
+        executor = OrderExecutor(SimpleNamespace(ib=self.ib, market_data=self.manager),
+                                 {'strategy': {}, 'symbol': {'exchange': 'SMART'}})
+        await executor.place_order(Stock('SPY', 'SMART', 'USD', conId=789), 'SELL', 100)
+        self.assertEqual(self.ib.reqMktData.call_args.args[0].exchange, 'SMART')
 
     async def test_gateway_loss_with_open_socket_invalidates_quotes(self):
         quote = await self.manager.get(self.contract, 'core')

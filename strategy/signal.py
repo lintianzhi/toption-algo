@@ -1,6 +1,6 @@
 import logging
 import math
-from strategy.entry_policy import rise_reduction
+from strategy.entry_policy import entry_capacity
 from datetime import datetime, timedelta
 
 class SignalGenerator:
@@ -25,59 +25,6 @@ class SignalGenerator:
         self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
         return self.tiers[0]
 
-    def get_dip_sell_limit(self, vxn_value, rule, current_stock_lots=0):
-        """Combined total position cap, including stock lots as before."""
-        tier = self.get_tier(vxn_value)
-        cap = min(rule['max_pos'], tier.get('max_dip_sell_qty', rule['max_pos']))
-        return max(0, cap - current_stock_lots)
-
-    def get_dip_sell_signal(self, current_price, vxn_value, rule, add_qty):
-        """
-        Generates signal for Dip Sell Put rule.
-        Uses volatility-tier OTM percentage and rule-specific DTE.
-        """
-        # Calculate Strike: Current Price * (1 + otm_pct)
-        tier = self.get_tier(vxn_value)
-        otm_pct = tier['otm_pct']
-        target_strike = round(current_price * (1 + otm_pct))
-        
-        # Get DTE: Use rule's DTE or fallback to global entry DTE
-        rule_dte = rule.get('dte')
-        if rule_dte is None:
-            rule_dte = self.config['strategy']['entry']['dte']
-
-        # Protection Long Put (Bull Put Spread) Check
-        long_strike = None
-        protection_cfg = self.config['strategy']['entry'].get('protection', {})
-        if protection_cfg.get('enabled', False):
-            vxn_threshold = protection_cfg.get('vxn_threshold', 30.0)
-            if vxn_value >= vxn_threshold:
-                protection_otm = protection_cfg.get('otm_pct', -0.06)
-                long_strike = round(current_price * (1 + protection_otm))
-
-        signal_reason = f"DIP SELL: Drop {rule['drop_pct']}% (Target {otm_pct*100:.1f}% OTM, {rule_dte} DTE)"
-        if long_strike:
-            signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
-        
-        return {
-            'action': 'OPEN',
-            'qty': add_qty,
-            'strike': target_strike,
-            'long_strike': long_strike,
-            'dte': rule_dte,
-            'reason': signal_reason,
-            'context': {
-                'drop_pct': rule['drop_pct'],
-                'add_qty': add_qty,
-                'target_strike': target_strike,
-                'long_strike': long_strike,
-                'otm_pct': otm_pct,
-                'vxn_value': vxn_value,
-                'max_dip_sell_qty': tier.get('max_dip_sell_qty', rule['max_pos']),
-                'dte': rule_dte
-            }
-        }
-
     def check_entry_signal(self, current_price, vxn_value, existing_positions,
                            current_stock_lots=0, daily_change_pct=None, pending_qty=0):
         """
@@ -97,22 +44,22 @@ class SignalGenerator:
             self.logger.warning(f"No tier found for VXN={vxn_value}. Using default.")
             tier_info = self.tiers[0]
             
-        target_qty = tier_info['qty']
-        reduction = rise_reduction(
-            self.config['strategy']['entry'].get('rise_reduction', {}), daily_change_pct
-        )
-        if reduction is None:
+        if not (math.isfinite(current_price) and current_price > 0 and math.isfinite(vxn_value) and vxn_value > 0):
+            return None
+        capacity = entry_capacity(self.config, tier_info, daily_change_pct, current_stock_lots)
+        if capacity is None:
             self.logger.warning('Entry skipped: current price/previous close unavailable.')
             return None
-        adjusted_target_qty = max(0, target_qty - reduction - current_stock_lots)
-        # Only short positions consume short-put capacity. Protective long puts
-        # must not reduce or inflate the strategy's target short quantity.
+        target_qty = capacity['target_qty']
+        reduction = capacity['rise_reduce_qty']
+        adjusted_target_qty = capacity['adjusted_target_qty']
         current_qty = sum(abs(p.position) for p in existing_positions if p.position < 0)
-        
         if current_qty + pending_qty >= adjusted_target_qty:
             return None
-
         qty_to_open = adjusted_target_qty - current_qty - pending_qty
+        qty_to_open = math.floor(qty_to_open)
+        if qty_to_open <= 0:
+            return None
         otm_pct = tier_info['otm_pct']
         
         target_strike_raw = current_price * (1 + otm_pct)
@@ -127,7 +74,7 @@ class SignalGenerator:
                 protection_otm = protection_cfg.get('otm_pct', -0.06)
                 long_strike = round(current_price * (1 + protection_otm))
 
-        signal_reason = f"VXN {vxn_value} -> Target {target_qty}x, Change {daily_change_pct}%, Reduce {reduction}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x, Pending {pending_qty}x)"
+        signal_reason = f"VXN {vxn_value}, Dip +{capacity['dip_increase_qty']} -> Target {target_qty}x, Change {daily_change_pct}%, Reduce {reduction}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x, Pending {pending_qty}x)"
         if long_strike:
             signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
 
@@ -137,6 +84,7 @@ class SignalGenerator:
             'strike': target_strike,
             'long_strike': long_strike,
             'dte': self.config['strategy']['entry']['dte'],
+            'entry_mode': 'dip' if capacity['dip_increase_qty'] > 0 else 'normal',
             'reason': signal_reason,
             'context': {
                 'vxn_value': vxn_value,
@@ -144,6 +92,7 @@ class SignalGenerator:
                 'target_strike': target_strike,
                 'long_strike': long_strike,
                 'tier_otm_pct': otm_pct,
+                **capacity,
                 'current_qty': current_qty,
                 'target_qty': target_qty,
                 'daily_change_pct': daily_change_pct,
