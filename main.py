@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import math
 import os
@@ -18,8 +19,10 @@ from strategy.signal import SignalGenerator
 from strategy.roll_finder import RollFinder
 from strategy.entry_policy import pending_entry_quantity, has_pending_combo
 from strategy.roll_policy import allocate_rolls
-from execution.order_executor import OrderExecutor
+from execution.order_executor import OrderExecutor, keep_ib_order_log
 from execution.extended_take_profit import ExtendedTakeProfit
+from execution.forced_close import ForcedClose
+from execution.roll_retry import RollRetry
 from utils.time_utils import MarketClock
 from utils.audit_logger import AuditLogger
 from utils.telegram_bot import TelegramBot
@@ -66,7 +69,7 @@ class SessionContext:
     def __init__(self):
         self.trading_enabled = True
 
-async def run_strategy_session(bot=None, suppress_alert=False):
+async def run_strategy_session(bot=None, suppress_alert=False, close_intents=None, roll_retries=None):
     """
     Runs a single session of the strategy.
     Args:
@@ -78,6 +81,10 @@ async def run_strategy_session(bot=None, suppress_alert=False):
     config = load_config()
     
     context = SessionContext()
+    if close_intents is None:
+        close_intents = {}
+    if roll_retries is None:
+        roll_retries = {}
 
     # --- Initialize Components ---
     connector = IBConnector(
@@ -171,7 +178,6 @@ async def run_strategy_session(bot=None, suppress_alert=False):
             for p in active_positions:
                 contract = p.contract
                 if contract and contract.secType in ('OPT', 'STK'):
-                    import copy
                     contract_copy = copy.copy(contract)
                     if contract_copy.secType == 'STK' and contract_copy.symbol == 'QQQ':
                         contract_copy.exchange = 'ISLAND'
@@ -509,6 +515,13 @@ async def run_strategy_session(bot=None, suppress_alert=False):
             # 4. Get Existing Positions
             positions = await connector.ib.reqPositionsAsync()
             held_ids = {p.contract.conId for p in positions if p.position}
+            shorts = {(p.account, p.contract.conId): -p.position for p in positions if p.position < 0}
+            for key, retry in list(roll_retries.items()):
+                if key not in shorts and await retry.ready(0, connector.ib):
+                    del roll_retries[key]
+            for key, intent in list(close_intents.items()):
+                if intent.reconcile_order() and intent.short_qty(positions) <= intent.keep_short:
+                    del close_intents[key]
             keep = [key for key, (quote, _) in connector.market_data.entries.items()
                     if quote.contract.conId in held_ids]
             connector.market_data.release('positions', keep=keep)
@@ -771,6 +784,41 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                 
                 if is_pending: continue
 
+                close_key = (pos.account, contract.conId)
+                retry = roll_retries.get(close_key)
+                if retry and not await retry.ready(abs(pos.position), connector.ib):
+                    continue  # Pending cancellation or fills not yet reflected in positions.
+                if retry and not forced_rolls.get(contract.conId):
+                    roll_retries.pop(close_key, None)  # Roll episode ended.
+
+                async def pursue_close(intent):
+                    retry_contract = copy.copy(contract)
+                    retry_contract.exchange = 'SMART'
+                    trade = await executor.retry_forced_close(retry_contract, intent, lambda:
+                        context.trading_enabled and market_clock.can_roll_positions(roll_stop_before_close))
+                    if trade is None:
+                        return  # Retain intent: no quote, pending order, or price above cap.
+                    status = trade.orderStatus
+                    msg = (f'Forced close #{trade.order.orderId}: {contract.localSymbol} '
+                           f'{status.status}, filled {status.filled:g}/{trade.order.totalQuantity:g}, '
+                           f'limit {trade.order.lmtPrice:.2f}')
+                    logger.info(msg)
+                    close_trace = str(uuid.uuid4())
+                    audit_logger.log_trade('CLOSE_FORCE', contract.localSymbol, trade.order.totalQuantity,
+                                           trade.order.lmtPrice, msg, trace_id=close_trace)
+                    if executor.has_fill(trade):
+                        audit_logger.log_execution(close_trace, trade)
+                    if bot: await bot.send_message(msg, level='INFO')
+
+                if close_key in close_intents:
+                    intent = close_intents[close_key]
+                    if not intent.reconcile_order():
+                        continue
+                    # A mandatory 0DTE exit is still a CLOSE, never a Roll.
+                    if not forced_0dte_closes.get(contract.conId):
+                        await pursue_close(intent)
+                        continue
+
                 forced_close_qty = forced_0dte_closes.get(contract.conId, 0)
                 forced_roll_qty = forced_rolls.get(contract.conId, 0)
                 
@@ -835,8 +883,12 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                     # Pre-flight verify
                     async def verify_position(target_conId, required_qty):
                         fresh_positions = await connector.ib.reqPositionsAsync()
-                        match = next((p for p in fresh_positions if p.contract.conId == target_conId), None)
-                        current_qty = abs(match.position) if match else 0.0
+                        match = next((p for p in fresh_positions if p.account == pos.account and
+                                      p.contract.conId == target_conId and p.position < 0), None)
+                        current_qty = -match.position if match else 0.0
+                        if signal['action'] == 'ROLL' and current_qty != abs(pos.position):
+                            logger.info('Roll deferred: short position changed during scan; recalculate next cycle.')
+                            return False
                         if current_qty < required_qty:
                             msg = f"Pos Mismatch for {target_conId}: Need {required_qty}, Have {current_qty}"
                             logger.warning(msg)
@@ -876,7 +928,8 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                     
                     elif signal['action'] == 'ROLL':
                         logger.info("Executing ROLL logic...")
-                        exclude_con_ids = set()
+                        retry = roll_retries.setdefault(close_key, RollRetry())
+                        exclude_con_ids = retry.excluded
                         
                         while True:
                             if not market_clock.can_roll_positions(roll_stop_before_close):
@@ -893,7 +946,10 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                             roll_result = await roll_finder.find_best_roll(clean_contract, underlying_price, exclude_con_ids=exclude_con_ids)
                             roll_candidate = roll_result['candidate']
                             if roll_result.get('error'):
-                                logger.warning("Roll skipped: %s", roll_result['error'])
+                                logger.warning('%s', RollFinder.format_skip(roll_result, clean_contract.localSymbol))
+                                if bot:
+                                    await bot.send_message(RollFinder.format_skip(
+                                        roll_result, clean_contract.localSymbol, max_examples=5), level='WARNING')
                                 break
 
                             # Searching market data can take long enough to cross
@@ -913,7 +969,9 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                             # Send diagnostic report to Telegram (single HTML message with expandable blockquote)
                             report_text, report_parse_mode = RollFinder.format_report(roll_result, clean_contract.localSymbol)
                             logger.info(f"Roll Report:\n{report_text}")
-                            if bot: await bot.send_message(report_text, level='INFO', parse_mode=report_parse_mode)
+                            if bot:
+                                await bot.send_message(report_text, level='INFO', parse_mode=report_parse_mode,
+                                                       size_fallback=RollFinder.compact_report(report_text, roll_result))
                             
                             if roll_candidate:
                                 if not await verify_position(clean_contract.conId, qty): break
@@ -933,7 +991,9 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                                 logger.info(msg)
                                 if bot: await bot.send_message(msg, level='INFO')
                                 
-                                trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty)
+                                trade_roll = await executor.execute_roll(clean_contract, roll_candidate, qty,
+                                    on_submit=lambda trade: retry.submitted(trade, roll_candidate,
+                                                                            abs(pos.position), connector.ib))
                                 
                                 if trade_roll is None:
                                     logger.warning("Roll not submitted; leaving position unchanged.")
@@ -954,29 +1014,26 @@ async def run_strategy_session(bot=None, suppress_alert=False):
                                     audit_logger.log_execution(trace_id, trade_roll)
                                     break  # Success! Exit retry loop
                                 else:
+                                    if (trade_roll.orderStatus.status not in ('Cancelled', 'ApiCancelled')
+                                            or executor.has_fill(trade_roll)):
+                                        logger.warning('Roll not confirmed fully cancelled without fills; '
+                                                       'defer further orders until fresh broker reconciliation.')
+                                        break
                                     msg_fail = f"⚠️ Roll 追单未成交被撤单 ({roll_candidate.localSymbol})，排除该合约，继续寻找下一个备选标的..."
                                     logger.warning(msg_fail)
                                     if bot: await bot.send_message(msg_fail, level='ALERT')
-                                    if roll_candidate.conId:
-                                        exclude_con_ids.add(roll_candidate.conId)
-                                    exclude_con_ids.add(roll_candidate.localSymbol)
+                                    if not await retry.ready(abs(pos.position), connector.ib):
+                                        break
                             else:
                                 msg = f"Roll Failed: No (more) valid roll candidates found for {clean_contract.localSymbol}. Closing position to mitigate risk."
                                 logger.warning(msg)
                                 if bot: await bot.send_message(msg, level='ALERT')
                                 
-                                # Fallback to CLOSE
-                                trade = await executor.place_order(clean_contract, 'BUY', qty)
-                                
-                                audit_logger.log_trade(
-                                    'CLOSE_FORCE', clean_contract.localSymbol, qty, 
-                                    trade.order.lmtPrice if trade else 0,
-                                    "Roll Failed - Forced Close", 
-                                    signal.get('context'), 
-                                    trace_id=trace_id
-                                )
-                                if trade: 
-                                    audit_logger.log_execution(trace_id, trade)
+                                intent = ForcedClose(pos.account, contract.conId,
+                                                     max(0, abs(pos.position) - qty), qty)
+                                close_intents[close_key] = intent
+                                roll_retries.pop(close_key, None)
+                                await pursue_close(intent)
                                 break
 
             # 7. Check Entry Signal (Only if Market Active)
@@ -1127,6 +1184,7 @@ async def run_strategy_session(bot=None, suppress_alert=False):
 async def main():
     logging.basicConfig(level=logging.INFO, 
                         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    logging.getLogger('ib_insync.ib').addFilter(keep_ib_order_log)
     logger = logging.getLogger('Supervisor')
     
     config = load_config()
@@ -1148,12 +1206,15 @@ async def main():
     logger.info("Starting Strategy Supervisor...")
     
     connection_alert_sent = False
+    close_intents = {}  # Survives strategy-session reconnects within this process.
+    roll_retries = {}
     try:
         while True:
 
             try:
                 # Pass the long-running bot instance and state to the session
-                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent)
+                status = await run_strategy_session(bot, suppress_alert=connection_alert_sent,
+                                                    close_intents=close_intents, roll_retries=roll_retries)
                 
                 if status == 'CONNECT_FAIL':
                     connection_alert_sent = True

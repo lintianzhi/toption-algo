@@ -90,6 +90,11 @@ class RollFinder:
             return result
         
         max_itm_pct = self.config['strategy']['roll'].get('max_itm_pct', 0.0)
+        trading_class = current_contract.tradingClass
+        if not trading_class:
+            result['error'] = 'Unknown trading class of held option; do not force-close'
+            return result
+        found_matching_chain = False
         
         # Scan loop
         for i in range(days_to_scan + 1):
@@ -102,7 +107,8 @@ class RollFinder:
             result['dates_scanned'] += 1
             
             from ib_insync import Option
-            wildcard = Option(self.feed.underlying_symbol, target_str, 0, 'P', self.config['symbol']['exchange'])
+            wildcard = Option(self.feed.underlying_symbol, target_str, 0, 'P', self.config['symbol']['exchange'],
+                              tradingClass=trading_class)
             details = await self.feed.ib.reqContractDetailsAsync(wildcard)
             
             date_label = f"{target_str[4:6]}/{target_str[6:8]}"
@@ -112,9 +118,16 @@ class RollFinder:
                 
             max_allowed_strike = current_price * (1 + max_itm_pct)
             
+            # Some expiries have multiple option classes for the same underlying.
+            # Filter before sorting/limiting so an unrelated strike cannot use
+            # a quote slot or count as missing data for the held class.
+            chain = [d.contract for d in details if d.contract.tradingClass == trading_class]
+            if not chain:
+                result['diagnostics'].append(f'┌ {date_label}: no listed {trading_class} puts')
+                continue
+            found_matching_chain = True
             daily_candidates = []
-            for d in details:
-                c = d.contract
+            for c in chain:
                 if c.strike <= max_allowed_strike and c.strike > current_price * 0.8:
                     daily_candidates.append(c)
             
@@ -128,6 +141,12 @@ class RollFinder:
                 cand.exchange = self.config['symbol']['exchange']
                 
                 is_excluded = (cand.conId and cand.conId in exclude_con_ids) or cand.localSymbol in exclude_con_ids
+                if is_excluded:
+                    # Already attempted and confirmed cancelled: its quote can
+                    # neither qualify it again nor make the scan incomplete.
+                    result['checked'].append(dict(symbol=cand.localSymbol, expiry=target_str,
+                        strike=cand.strike, bid=None, ask=None, mid=None, net_credit=None, status='EXCLUDED'))
+                    continue
                 
                 cand_ticker = await candidate_lease.get(cand)
                 
@@ -169,9 +188,7 @@ class RollFinder:
                     net_credit = entry['mid'] - close_mid
                     entry['net_credit'] = round(net_credit, 2)
                     
-                    if is_excluded:
-                        entry['status'] = 'EXCLUDED'
-                    elif net_credit >= effective_min_credit:
+                    if net_credit >= effective_min_credit:
                         entry['status'] = 'SELECTED'
                         result['checked'].append(entry)
                         result['candidate'] = cand
@@ -182,10 +199,45 @@ class RollFinder:
                 
                 result['checked'].append(entry)
         
-        if any(item['status'] == 'NO_DATA' for item in result['checked']):
+        if not found_matching_chain:
+            result['error'] = f'No confirmed option chain for {trading_class}; do not force-close'
+        elif any(item['status'] == 'NO_DATA' for item in result['checked']):
             result['error'] = 'Incomplete candidate market data; do not force-close'
         self.logger.warning("No suitable roll candidate found.")
         return result
+
+    @staticmethod
+    def format_skip(result, source_symbol, max_examples=None):
+        """Plain text: retain every bad quote in logs, fewer examples in Telegram."""
+        checked = result['checked']
+        missing = [item for item in checked if item['status'] == 'NO_DATA']
+        rejected = sum(item['status'] == 'REJECTED' for item in checked)
+        excluded = sum(item['status'] == 'EXCLUDED' for item in checked)
+        lines = [f"Roll skipped: {source_symbol} — {result['error']}",
+                 f"Checked {len(checked)} | Invalid quote {len(missing)} | "
+                 f"Below credit {result['min_credit']:.2f}: {rejected} | Excluded {excluded}"]
+        examples = missing if max_examples is None else missing[:max_examples]
+        for item in examples:
+            bid, ask = item['bid'], item['ask']
+            unavailable = [name for name, value in [('bid', bid), ('ask', ask)] if value is None]
+            reason = 'no valid ' + '/'.join(unavailable) if unavailable else 'crossed bid/ask'
+            label = item['symbol'] or f"{item['expiry']} {item['strike']:g}P"
+            bid_text = 'N/A' if bid is None else f'{bid:.2f}'
+            ask_text = 'N/A' if ask is None else f'{ask:.2f}'
+            lines.append(f'{label}: bid={bid_text} ask={ask_text} ({reason})')
+        if len(examples) < len(missing):
+            lines.append(f'+{len(missing) - len(examples)} more in bot.log')
+        return '\n'.join(lines)
+
+    @staticmethod
+    def compact_report(full_report, result):
+        """Keep the header and outcome, replacing the large candidate list."""
+        head, marker, rest = full_report.partition('<blockquote expandable>')
+        if not marker:
+            return full_report
+        _, _, outcome = rest.partition('</blockquote>')
+        return (f"{head}Checked {len(result['checked'])} candidates. "
+                f"Full report: bot.log{outcome}")
 
     @staticmethod
     def format_report(result, source_symbol):
@@ -237,7 +289,9 @@ class RollFinder:
                 cand_lines.append(f"┌ {date_label}:")
             
             strike = f"{entry['strike']:.0f}P"
-            if entry['mid'] is not None:
+            if entry['status'] == 'EXCLUDED' and entry['mid'] is None:
+                cand_lines.append(f"│ {strike:>6}  🚫 Already attempted")
+            elif entry['mid'] is not None:
                 credit = entry['net_credit']
                 credit_str = f"+{credit:.2f}" if credit >= 0 else f"{credit:.2f}"
                 spread = ""
@@ -271,7 +325,8 @@ class RollFinder:
                 gap = result['min_credit'] - best['net_credit']
                 lines.append(f"❌ Best: {best['symbol']}  Credit {best['net_credit']:+.2f}  (差 ${gap:.2f})")
             else:
-                lines.append(f"❌ All {len(checked)} candidates no data")
+                lines.append(f"❌ No eligible candidate: {sum(e['status'] == 'EXCLUDED' for e in checked)} excluded, "
+                             f"{sum(e['status'] == 'NO_DATA' for e in checked)} without valid quotes")
 
         return '\n'.join(lines), 'HTML'
 

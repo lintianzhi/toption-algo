@@ -5,6 +5,12 @@ import logging
 from ib_insync import Order, LimitOrder, Trade, Contract, ComboLeg, TagValue
 import math
 
+
+def keep_ib_order_log(record):
+    """Smart chasing logs its own compact replacement request."""
+    return not (record.name == 'ib_insync.ib' and record.levelno == logging.INFO
+                and record.getMessage().startswith('placeOrder: Modify order Trade('))
+
 class OrderExecutor:
     def __init__(self, connector, config):
         self.ib = connector.ib
@@ -50,7 +56,15 @@ class OrderExecutor:
         async with self.market_data.scope() as lease:
             return await self._place_order(lease, contract, action, quantity, limit_price, algo_params)
 
-    async def _place_order(self, lease, contract, action, quantity, limit_price=None, algo_params=None):
+    async def retry_forced_close(self, contract, intent, allowed):
+        if not allowed() or not intent.reconcile_order():
+            return None
+        async with self.market_data.scope() as lease:
+            return await self._place_order(lease, contract, 'BUY', intent.remaining,
+                                           forced_close=intent, allowed=allowed)
+
+    async def _place_order(self, lease, contract, action, quantity, limit_price=None, algo_params=None,
+                           forced_close=None, allowed=None):
         """
         Places a limit order with smart chasing logic (Passive -> Aggressive).
         """
@@ -110,6 +124,10 @@ class OrderExecutor:
                 break
             await asyncio.sleep(0.1)
             
+        if forced_close is not None:
+            quantity = await forced_close.retry_quantity(self.ib)
+            if quantity <= 0 or not allowed():
+                return None
         valid_quote = (math.isfinite(ticker.bid) and math.isfinite(ticker.ask) and 0 < ticker.bid <= ticker.ask)
 
         if not valid_quote:
@@ -125,6 +143,13 @@ class OrderExecutor:
             return None
 
         step = max(0.01, round(spread * 0.1, 2))
+        if forced_close is not None:
+            if forced_close.ceiling is None:
+                forced_close.ceiling = ticker.ask
+            if ticker.ask > forced_close.ceiling:
+                self.logger.info('Forced close deferred: ask %.2f above original ceiling %.2f', ticker.ask, forced_close.ceiling)
+                return None
+            limit_price = forced_close.ceiling
         
         # Determine Limit Prices for Chasing
         if action == 'SELL': # Short Put (Open) -> Want High Price
@@ -151,11 +176,17 @@ class OrderExecutor:
         if account_id:
             order.account = account_id
 
+        if forced_close is not None:
+            order.account = forced_close.account
+            order.orderRef = 'ROLL_FAILED_CLOSE'
         trade = self.ib.placeOrder(contract, order)
-        
+        if forced_close is not None:
+            forced_close.order = trade  # Retain even if chasing is interrupted.
+
         # 3. Chasing Logic
         adjustment = -step if action == 'SELL' else step
-        return await self._smart_chase(trade, contract, current_price, end_price, adjustment, quotes=(ticker,))
+        return await self._smart_chase(trade, contract, current_price, end_price, adjustment,
+                                       quotes=(ticker,), forced_allowed=allowed)
 
     async def execute_spread(self, short_contract, long_contract, quantity):
         """
@@ -181,11 +212,11 @@ class OrderExecutor:
         
         return trade_short
 
-    async def execute_roll(self, close_contract, open_contract, quantity, net_credit_target=0.0):
+    async def execute_roll(self, close_contract, open_contract, quantity, net_credit_target=0.0, on_submit=None):
         async with self.market_data.scope() as lease:
-            return await self._execute_roll(lease, close_contract, open_contract, quantity, net_credit_target)
+            return await self._execute_roll(lease, close_contract, open_contract, quantity, net_credit_target, on_submit)
 
-    async def _execute_roll(self, lease, close_contract, open_contract, quantity, net_credit_target=0.0):
+    async def _execute_roll(self, lease, close_contract, open_contract, quantity, net_credit_target=0.0, on_submit=None):
         """
         Smart Roll Execution using Combo Order.
         """
@@ -274,9 +305,12 @@ class OrderExecutor:
 
         trade = self.ib.placeOrder(contract, order)
         
+        if on_submit:
+            on_submit(trade)
         return await self._smart_chase(trade, contract, current_price, end_price, step, quotes=pricing_quotes)
 
-    async def _smart_chase(self, trade, contract, current_price, end_price, price_adjustment, quotes=()):
+    async def _smart_chase(self, trade, contract, current_price, end_price, price_adjustment,
+                           quotes=(), forced_allowed=None):
         """
         Shared logic to monitor order and adjust price stepwise.
         """
@@ -304,6 +338,14 @@ class OrderExecutor:
             
             if not self.ib.isConnected():
                 return trade
+            if forced_allowed is not None:
+                if trade.orderStatus.status == 'PendingCancel':
+                    return trade  # Intent retains the handle until broker confirmation.
+                if not forced_allowed() or i == attempts - 1:
+                    break
+                if (trade.orderStatus.status not in ('Submitted', 'PreSubmitted') or
+                        (trade.log and trade.log[-1].message == 'Modify')):
+                    continue  # Don't stack unacknowledged amendments.
             if any(not math.isfinite(q.bid) or not math.isfinite(q.ask) for q in quotes):
                 self.logger.warning("Quotes expired; cancelling unfilled order instead of chasing.")
                 self.ib.cancelOrder(order)
@@ -321,9 +363,12 @@ class OrderExecutor:
                 if new_price > end_price: new_price = end_price
             
             if new_price != current_price:
-                self.logger.info(f"Adjusting Price: {current_price} -> {new_price}")
                 order.lmtPrice = new_price
                 self.ib.placeOrder(contract, order)
+                self.logger.info('%s modify requested | order=%s | limit=%.2f -> %.2f | status=%s | filled=%g/%g',
+                                 'Roll' if contract.secType == 'BAG' else contract.localSymbol,
+                                 order.orderId, current_price, new_price, trade.orderStatus.status,
+                                 self.get_filled_quantity(trade), order.totalQuantity)
                 current_price = new_price
             else:
                 self.logger.debug(f"Reached end price {end_price}, waiting for execution ({i+1}/{attempts})...")

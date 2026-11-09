@@ -1,8 +1,11 @@
 import logging
 import asyncio
 import time
+import html
+import re
 from contextlib import suppress
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, ApplicationBuilder
 from telegram.request import HTTPXRequest
 
@@ -158,7 +161,7 @@ class TelegramBot:
             return False
         return True
 
-    async def send_message(self, text, level='INFO', parse_mode=None):
+    async def send_message(self, text, level='INFO', parse_mode=None, size_fallback=None):
         """Sends a message to all allowed users."""
         if not self.running or not self.application:
             return
@@ -172,13 +175,24 @@ class TelegramBot:
             prefix = "✅"
 
         formatted_text = f"{prefix} {text}"
+        fallback = f'{prefix} {size_fallback}' if size_fallback is not None else None
+        if fallback:
+            visible = (html.unescape(re.sub(r'<[^>]+>', '', formatted_text))
+                       if parse_mode == 'HTML' else formatted_text)
+            if len(visible) > 4096:
+                formatted_text = fallback
         
         # Broadcast to all allowed users
         for user_id in self.allowed_users:
             try:
-                await self.application.bot.send_message(
-                    chat_id=user_id, text=formatted_text, parse_mode=parse_mode
-                )
+                try:
+                    await self.application.bot.send_message(
+                        chat_id=user_id, text=formatted_text, parse_mode=parse_mode
+                    )
+                except BadRequest as exc:
+                    if not fallback or formatted_text == fallback or 'message is too long' not in str(exc).lower():
+                        raise
+                    await self.application.bot.send_message(chat_id=user_id, text=fallback, parse_mode=parse_mode)
             except Exception as e:
                 logger.error(f"Failed to send Telegram message to {user_id}: {e}")
 
@@ -220,21 +234,27 @@ class TelegramBot:
         if not await self._check_auth(update): return
         logger.info('Received /positions command.')
         if self.get_positions_callback:
-            await update.message.reply_text('正在查询持仓…')
             try:
                 positions = await asyncio.wait_for(self.get_positions_callback(), self.positions_timeout)
                 # Split message if too long (Telegram limit ~4096 chars)
                 if len(positions) > 4000:
                     positions = positions[:4000] + "\n...(truncated)"
-                await update.message.reply_text(f"📊 Positions:\n{positions}")
-                logger.info('/positions reply sent.')
+                reply = f"📊 Positions:\n{positions}"
             except asyncio.TimeoutError:
                 logger.warning('/positions query timed out after %ss.', self.positions_timeout)
-                await update.message.reply_text('持仓查询超时，请稍后重试。行情或 IBKR 查询暂时不可用。')
+                reply = f'持仓查询超时（{self.positions_timeout:g} 秒），请稍后重试。'
             except Exception as e:
-                await update.message.reply_text(f"Error fetching positions: {e}")
+                logger.exception('/positions query failed.')
+                reply = f"Error fetching positions: {e}"
         else:
-            await update.message.reply_text("Position data unavailable.")
+            reply = 'Position data unavailable: strategy session is not ready.'
+        # A delivery error is not an IBKR error. Do not send a second message
+        # if Telegram times out: the first reply may already be delivered.
+        try:
+            await update.message.reply_text(reply)
+            logger.info('/positions reply sent.')
+        except Exception as exc:
+            logger.warning('/positions reply delivery failed (%s).', type(exc).__name__)
 
     async def _cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self._check_auth(update): return

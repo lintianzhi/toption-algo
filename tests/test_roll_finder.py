@@ -42,7 +42,7 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         """Should find a roll candidate if conditions met."""
         # Setup: Current Position
         from ib_insync import Option
-        current_contract = Option('QQQ', '20231210', 100, 'P', 'SMART', conId=123)
+        current_contract = Option('QQQ', '20231210', 100, 'P', 'SMART', conId=123, tradingClass='QQQ')
         current_contract.lastTradeDateOrContractMonth = '20231210' # Current Expiry
         current_contract.strike = 100
         current_contract.symbol = 'QQQ'
@@ -60,9 +60,9 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         from ib_insync import Option
         
         mock_detail_97 = MagicMock()
-        mock_detail_97.contract = Option('QQQ', '20231220', 97, 'P', 'SMART')
+        mock_detail_97.contract = Option('QQQ', '20231220', 97, 'P', 'SMART', tradingClass='QQQ')
         mock_detail_98 = MagicMock()
-        mock_detail_98.contract = Option('QQQ', '20231220', 98, 'P', 'SMART')
+        mock_detail_98.contract = Option('QQQ', '20231220', 98, 'P', 'SMART', tradingClass='QQQ')
         
         self.mock_feed.ib.reqContractDetailsAsync.return_value = [mock_detail_97, mock_detail_98]
         
@@ -113,6 +113,24 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.mock_feed.market_data.entries)
         self.assertEqual(self.mock_feed.ib.cancelMktData.call_count, 3)
 
+    async def test_standard_650_655_checked_not_other_class_652(self):
+        from ib_insync import Option
+        from types import SimpleNamespace
+        def option(strike, cls, cid):
+            return Option('QQQ', '20261204', strike, 'P', 'SMART', tradingClass=cls, conId=cid)
+        held = option(678, 'QQQ', 1)
+        held.lastTradeDateOrContractMonth = '20231210'
+        chain = [option(652, '2QQQ', 2), option(650, 'QQQ', 3), option(655, 'QQQ', 4)]
+        ib = fake_ib(lambda c: {'bid': 2, 'ask': 2} if c.strike != 655 else {'bid': 1, 'ask': 1})
+        ib.reqContractDetailsAsync = AsyncMock(return_value=[SimpleNamespace(contract=c) for c in chain])
+        self.mock_feed.ib = ib
+        self.mock_feed.market_data = MarketData(ib)
+        result = await self.roll_finder.find_best_roll(held, 660)
+        self.assertEqual([item['strike'] for item in result['checked']], [655, 650])
+        self.assertEqual(result['candidate'].strike, 650)
+        self.assertEqual(ib.reqContractDetailsAsync.call_args.args[0].tradingClass, 'QQQ')
+        self.assertNotIn(652, [call.args[0].strike for call in ib.reqMktData.call_args_list])
+
     def test_format_report_with_diagnostics(self):
         result = {
             'candidate': None,
@@ -134,6 +152,28 @@ class TestRollFinder(unittest.IsolatedAsyncioTestCase):
         self.assertIn("QQQ 260727P00701000", text)
         self.assertIn("<blockquote expandable>", text)
         self.assertIn("⚠️ 该日期无可用的有效到期链", text)
+
+    def test_skip_report_distinguishes_bad_quotes_from_low_credit(self):
+        result = dict(error='Incomplete candidate market data; do not force-close', min_credit=0,
+                      checked=[dict(status='NO_DATA', symbol='A', bid=None, ask=2),
+                               dict(status='NO_DATA', symbol='B', bid=3, ask=None),
+                               dict(status='NO_DATA', symbol='C', bid=3, ask=2),
+                               dict(status='NO_DATA', symbol='', expiry='20261130', strike=660, bid=None, ask=None),
+                               dict(status='EXCLUDED'), dict(status='REJECTED')])
+        report = RollFinder.format_skip(result, '678P')
+        self.assertIn('Invalid quote 4 | Below credit 0.00: 1 | Excluded 1', report)
+        for line in ['A: bid=N/A ask=2.00 (no valid bid)', 'B: bid=3.00 ask=N/A (no valid ask)',
+                     'C: bid=3.00 ask=2.00 (crossed bid/ask)', '20261130 660P: bid=N/A ask=N/A']:
+            self.assertIn(line, report)
+        brief = RollFinder.format_skip(result, '678P', max_examples=2)
+        self.assertNotIn('crossed bid/ask', brief)
+        self.assertIn('+2 more in bot.log', brief)
+
+    def test_skip_before_candidate_search_reports_original_error(self):
+        report = RollFinder.format_skip(dict(error='Timeout getting close cost (5s)', min_credit=0,
+                                             checked=[]), '678P')
+        self.assertIn('Timeout getting close cost', report)
+        self.assertIn('Checked 0', report)
 
 if __name__ == '__main__':
     unittest.main()

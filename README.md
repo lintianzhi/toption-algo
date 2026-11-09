@@ -27,6 +27,24 @@ of a fill. Validate in paper trading before deployment.
 
 ### Subscription management
 
+During a roll episode, attempts are tracked per account and held contract.
+Pending cancellation blocks another roll or forced close. A broker-confirmed
+cancelled candidate is skipped in subsequent scans, even when the cancellation
+arrives after the chasing timeout. After partial fills the bot also waits for
+the old short position to reflect the fill before recalculating quantity. An
+unresolved broker status means wait, not assume cancellation. Retry state is
+in memory across strategy cycles/sessions, not across process restarts.
+
+If an exhausted roll search triggers a forced close, the bot remembers the
+account, contract and quantity to buy back across strategy cycles. A cancelled
+attempt does not send those contracts back into roll selection. Each retry
+checks the previous order's terminal status, fills, broker open orders and
+fresh short holdings. It will not pay above the first valid ask of this forced
+close; an out-of-range or unavailable quote leaves the intent waiting. Regular
+session/cutoff guards still apply. Incomplete roll data alone does not trigger
+this mode. Intents survive session reconnects in the same process, not a full
+bot restart; reconcile outstanding orders/positions before restarting.
+
 Assignment stock sales reuse the QQQ ISLAND quote subscription while submitting
 the order through SMART. `strategy.execution.stock_quote_timeout_seconds`
 (default 10) bounds the wait for a fresh last/bid price after subscription.
