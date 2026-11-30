@@ -127,8 +127,8 @@ class TestSignalGenerator(unittest.TestCase):
         self.assertEqual(signal['qty'], 1)
         self.assertEqual(signal['context']['current_qty'], 1)
 
-    def test_entry_signal_protection(self):
-        """Test entry signal includes long_strike when protection is enabled and VXN >= threshold."""
+    def test_entry_signal_no_longer_buys_vxn_hedge(self):
+        """Legacy hedge settings must not create a protective leg."""
         self.config['strategy']['entry']['protection'] = {
             'enabled': True,
             'vxn_threshold': 20.0,
@@ -140,7 +140,7 @@ class TestSignalGenerator(unittest.TestCase):
         signal = signal_gen.check_entry_signal(current_price=100, vxn_value=25, existing_positions=[])
         self.assertIsNotNone(signal)
         self.assertEqual(signal['strike'], 99)
-        self.assertEqual(signal['long_strike'], 94) # round(100 * 0.94)
+        self.assertIsNone(signal['long_strike'])
 
 if __name__ == '__main__':
     unittest.main()

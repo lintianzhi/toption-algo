@@ -43,6 +43,8 @@ class TelegramBot:
         self.stop_logic_callback = None      # async () -> void
         self.resume_logic_callback = None    # async () -> void
         self.flatten_logic_callback = None   # async () -> str
+        self.atr_status_callback = None
+        self.atr_adopt_callback = None
 
     async def _error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Log the error and send a telegram message to notify the developer."""
@@ -76,6 +78,8 @@ class TelegramBot:
             self.application.add_handler(CommandHandler("pause", self._cmd_stop))
             self.application.add_handler(CommandHandler("resume", self._cmd_resume))
             self.application.add_handler(CommandHandler("flatten", self._cmd_flatten))
+            self.application.add_handler(CommandHandler("atr", self._cmd_atr))
+            self.application.add_handler(CommandHandler("atr_adopt", self._cmd_atr_adopt))
             
             # Only initialize once
             await self.application.initialize()
@@ -213,6 +217,8 @@ class TelegramBot:
         help_text = (
             "/health - Check system status\n"
             "/positions - View current positions\n"
+            "/atr - ATR reference, stops and order state\n"
+            "/atr_adopt <conId> CONFIRM - Reset ATR reference after review\n"
             "/pause or /stop - Pause trading logic\n"
             "/resume - Resume trading logic\n"
             "/flatten - Emergency close all open options positions\n"
@@ -263,6 +269,27 @@ class TelegramBot:
             await update.message.reply_text("🛑 TRADING LOGIC STOPPED / PAUSED.")
         else:
             await update.message.reply_text("Stop command not linked.")
+
+    async def _cmd_atr(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self._check_auth(update): return
+        try:
+            text = await self.atr_status_callback() if self.atr_status_callback else 'ATR not available.'
+            for start in range(0, len(text), 3500):
+                await update.message.reply_text(text[start:start + 3500])
+        except Exception as e:
+            await update.message.reply_text(f'ATR status failed: {e}')
+
+    async def _cmd_atr_adopt(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self._check_auth(update): return
+        # Explicit confirmation protects against accidentally resetting a tightened stop.
+        if len(context.args) != 2 or context.args[1].upper() != 'CONFIRM':
+            await update.message.reply_text('Reset ATR reference/stop: /atr_adopt <conId> CONFIRM. This may loosen your stop.')
+            return
+        try:
+            result = await self.atr_adopt_callback(int(context.args[0])) if self.atr_adopt_callback else 'ATR not available.'
+            await update.message.reply_text(result)
+        except Exception as e:
+            await update.message.reply_text(f'ATR re-adoption failed: {e}')
 
     async def _cmd_resume(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self._check_auth(update): return

@@ -125,6 +125,15 @@ def load_config():
         'enabled': False, 'rules': [dict(r) for r in DEFAULT_DIP_RULES]})
     for tier in strategy.get('entry', {}).get('tiers', []):
         tier.setdefault('max_sp_qty', tier['qty'])
+    strategy['entry'].setdefault('min_interval_minutes', 5)
+    prot = strategy['entry'].setdefault('protection', {})
+    prot.setdefault('enabled', False)
+    prot.setdefault('lookback_trading_days', 3)
+    prot.setdefault('daily_drop_pct', 2.0)
+    from strategy.atr_policy import DEFAULTS
+    atr = cfg.setdefault('atr_management', {})
+    for key, value in DEFAULTS.items():
+        atr.setdefault(key, list(value) if isinstance(value, list) else value)
     return cfg
 
 
@@ -161,6 +170,23 @@ def set_val(data, path, value):
 def parse_value(text, vtype):
     """Parse and validate user input by expected type."""
     text = text.strip()
+    if vtype == 'symbols':
+        return list(dict.fromkeys(s.upper() for s in text.replace(',', ' ').split())) if text not in ('[]', '-') else []
+    if vtype == 'positive_int':
+        value = int(text)
+        if value < 1:
+            raise ValueError('Must be a positive integer')
+        return value
+    if vtype == 'positive_float':
+        value = float(text)
+        if not 0 < value < float('inf'):
+            raise ValueError('Must be positive and finite')
+        return value
+    if vtype == 'nonnegative_float':
+        value = float(text)
+        if not 0 <= value < float('inf'):
+            raise ValueError('Must be finite and non-negative')
+        return value
     if vtype == 'int':
         return int(text)
     elif vtype == 'float':
@@ -175,6 +201,19 @@ def parse_value(text, vtype):
 # ══════════════════════════════════════════
 
 CATS = {
+    'atr': {
+        'icon': '📐', 'name': 'ATR 独立持仓管理',
+        'fields': [
+            ('atr_management.enabled', '启用 ATR', 'bool'),
+            ('atr_management.symbols', '白名单（QQQ, QQQ.CALL, TSM.PUT）', 'symbols'),
+            ('atr_management.min_dte', '期权 DTE 必须大于', 'positive_int'),
+            ('atr_management.atr_period', 'ATR 周期', 'positive_int'),
+            ('atr_management.initial_stop_atr', '初始止损 ATR 倍数', 'positive_float'),
+            ('atr_management.trailing_exit_atr', '跟踪退出 ATR 倍数', 'positive_float'),
+            ('atr_management.max_spread_pct', '最大买卖价差 (%)', 'positive_float'),
+            ('atr_management.order_timeout_seconds', '平仓挂单超时秒数', 'positive_float'),
+        ],
+    },
     'rise': {
         'icon': '📉', 'name': '上涨扣减 Entry',
         'fields': [('strategy.entry.rise_reduction.enabled', '启用上涨扣减', 'bool')],
@@ -198,9 +237,10 @@ CATS = {
         'icon': '📈', 'name': '开仓 Entry',
         'fields': [
             ('strategy.entry.dte',                         'DTE 到期天数',    'int'),
-            ('strategy.entry.protection.enabled',          '对冲保护',        'bool'),
-            ('strategy.entry.protection.vxn_threshold',    'VXN 触发阈值',   'float'),
-            ('strategy.entry.protection.otm_pct',          '保护脚 OTM%',    'float'),
+            ('strategy.entry.min_interval_minutes', '开仓间隔（分钟，0关闭）', 'nonnegative_float'),
+            ('strategy.entry.protection.enabled', '急跌暂停新增 SP（不影响 Roll）', 'bool'),
+            ('strategy.entry.protection.lookback_trading_days', '回看交易日数', 'int'),
+            ('strategy.entry.protection.daily_drop_pct', '单日急跌阈值 (%)', 'float'),
         ],
         'array': (
             'strategy.entry.tiers', 'VXN 分档',
@@ -398,11 +438,14 @@ def build_show_config():
     prot = e.get('protection', {})
 
     lines = ['📋 *当前配置概览*\n']
+    atr = cfg['atr_management']
+    lines.append(f"📐 ATR {'✅' if atr['enabled'] else '❌'} | {', '.join(atr['symbols']) or '(empty)'} | ATR({atr['atr_period']}) | SL {atr['initial_stop_atr']}x / Trail {atr['trailing_exit_atr']}x | DTE > {atr['min_dte']}")
 
     # Entry
     p_icon = '✅' if prot.get('enabled') else '❌'
     lines.append(f"📈 *Entry*  DTE={e.get('dte', '?')}")
-    lines.append(f"  保护: {p_icon}  VXN≥{prot.get('vxn_threshold', '?')}  OTM {prot.get('otm_pct', '?')}")
+    lines.append(f"  急跌暂停新增 SP: {p_icon}  最近{prot['lookback_trading_days']}个交易日，跌幅≥{prot['daily_drop_pct']}%（Roll 不受影响）")
+    lines.append(f"  开仓间隔: {e['min_interval_minutes']} 分钟（普通/Dip共用）")
     for i, t in enumerate(e.get('tiers', [])):
         lines.append(f"  #{i+1} VXN {t['vxn_min']}~{t['vxn_max']} → {t['qty']}手, OTM {t['otm_pct']}, 总额度上限 {t.get('max_sp_qty', '规则上限')}")
 
@@ -537,6 +580,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     data = query.data
+    if data.startswith(('e:', 't:')) and not _find_cat_for_path(data.split(':', 1)[1]):
+        await query.edit_message_text('菜单已更新，请重新发送 /config。')
+        return
 
     try:
         # ── Main Menu ──

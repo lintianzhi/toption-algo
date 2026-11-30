@@ -16,6 +16,9 @@ nest_asyncio.apply()
 from broker.connector import IBConnector
 from broker.data_feed import DataFeed
 from strategy.signal import SignalGenerator
+from strategy.entry_guard import DrawdownPause, EntryCooldown
+from execution.atr_manager import ATRManager
+from utils.session_preparation import prepare_session
 from strategy.roll_finder import RollFinder
 from strategy.entry_policy import pending_entry_quantity, has_pending_combo
 from strategy.roll_policy import allocate_rolls
@@ -359,62 +362,31 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
         await asyncio.sleep(60)
         return 'CONNECT_FAIL' # Restart
 
-    # --- Startup: Cancel Existing Orders for Configured Symbol ---
-    try:
-        logger.info("Checking for existing orders to cancel...")
-        # Use reqAllOpenOrdersAsync to ensure we see orders from previous sessions/clientIds
-        existing_orders = await connector.ib.reqAllOpenOrdersAsync()
-        target_symbol = config['symbol']['underlying']
-        
-        cancelled_count = 0
-        for trade in existing_orders:
-            # Check symbol for both STK and OPT
-            is_target = False
-            if trade.contract.symbol == target_symbol:
-                is_target = True
-            
-            if is_target:
-                # If the order was placed by another client, we may need to bind it to this client or just cancel it carefully.
-                # ib_insync 'cancelOrder' usually works if the order object is valid.
-                # However, manual or other-client orders might have 0 as orderId in some contexts if not fully bound, 
-                # but reqAllOpenOrders should populate it.
-                # Error 10147 with OrderId 0 suggests we are sending a cancel for an order without a valid ID.
-                
-                if trade.order.orderId == 0:
-                    # If orderId is 0, we can't cancel it easily via API unless we bind it. 
-                    # But usually reqAllOpenOrders provides valid IDs.
-                    # If it's a manual order, it has a permId.
-                    logger.warning(f"Skipping cancel for {trade.contract.localSymbol} (OrderId 0). Manual intervention required.")
-                    continue
-
-                logger.info(f"Cancelling existing order: {trade.contract.localSymbol} {trade.order.action} {trade.order.totalQuantity} (ClientId: {trade.order.clientId}, OrderId: {trade.order.orderId})")
-                connector.ib.cancelOrder(trade.order)
-                cancelled_count += 1
-        
-        if cancelled_count > 0:
-            msg = f"Startup: Cancelled {cancelled_count} existing orders for {target_symbol}."
-            logger.info(msg)
-            if bot: await bot.send_message(msg, level='INFO')
-            # Wait a bit for cancellations to propagate
-            await asyncio.sleep(2)
-            
-    except Exception as e:
-        logger.error(f"Failed to cancel existing orders on startup: {e}")
 
     feed = DataFeed(connector, config)
+    entry_pause = DrawdownPause(connector.ib, feed.underlying_contract,
+                               config['strategy']['entry'].get('protection', {}))
+    cooldown_account = config.get('account', {}).get('id') or ','.join(sorted(connector.ib.managedAccounts()))
+    entry_cooldown = EntryCooldown(f"{cooldown_account}:{config['symbol']['underlying']}")
+    entry_interval = config['strategy']['entry'].get('min_interval_minutes', 5)
     executor = OrderExecutor(connector, config)
     strategy = SignalGenerator(config)
     extended_tp = ExtendedTakeProfit(connector, config, market_clock)
     roll_finder = RollFinder(feed, config)
-    
-    # Wait for market details on startup
+    atr_manager = None
     try:
-        underlying_contract = feed.underlying_contract
-        await market_clock.update_market_hours(connector, underlying_contract)
+        atr_manager = ATRManager(connector, config, bot)
+        if bot:
+            async def atr_status():
+                return atr_manager.summary()
+            bot.atr_status_callback = atr_status
+            bot.atr_adopt_callback = atr_manager.readopt
     except Exception as e:
-        logger.error(f"Failed to fetch market hours: {e}")
-        if bot: await bot.send_message(f"Market Data Error: {e}", level='WARNING')
-        # Don't kill session yet, maybe we can fetch it later
+        logger.exception('ATR initialization failed; SP remains enabled')
+        if bot:
+            await bot.send_message(f'ATR disabled due to initialization error: {e}', level='WARNING')
+    
+    await prepare_session(connector, config, feed, market_clock, entry_pause, bot, atr_manager=atr_manager)
         
     logger.info("Strategy Session Started.")
     if bot: await bot.send_message("Strategy Session Started.", level='SUCCESS')
@@ -488,9 +460,16 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
 
             
             # Check Logic Switch
+            if entry_pause.date != market_clock.get_current_time().date():
+                await prepare_session(connector, config, feed, market_clock, entry_pause, bot,
+                                      new_session=False, atr_manager=atr_manager)
             if not context.trading_enabled:
                 await asyncio.sleep(5)
                 continue
+
+            # Independent long-position manager runs before QQQ/VXN/SP gates.
+            if atr_manager:
+                await atr_manager.run(allowed=lambda: context.trading_enabled)
 
             # Outside RTH is a separate close-only path: no VXN dependency,
             # assignment sale, stop loss, forced expiry exit, roll or entry.
@@ -1038,6 +1017,9 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
 
             # 7. Check Entry Signal (Only if Market Active)
             if is_market_active:
+                if entry_cooldown.remaining(entry_interval) > 0:
+                    await asyncio.sleep(60)
+                    continue
                 # Check for pending entry orders first to avoid duplicates
                 # We specifically check for open SELL orders on Puts
                 open_orders_req = await connector.ib.reqOpenOrdersAsync()
@@ -1070,6 +1052,10 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
                 )
                 
                 if entry_signal and entry_signal['action'] == 'OPEN':
+                    if await entry_pause.blocks_entry(market_clock.get_current_time().date(), underlying_price):
+                        logger.debug('New SP entry paused: drawdown triggered or history unavailable.')
+                        await asyncio.sleep(60)
+                        continue
                     if entry_signal['entry_mode'] == 'normal' and not market_clock.can_trade_entry():
                         await asyncio.sleep(60)
                         continue
@@ -1087,18 +1073,6 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
 
                     best_contract = min(puts, key=lambda x: abs(x.strike - target_strike))
                     
-                    long_strike = entry_signal.get('long_strike')
-                    long_contract = None
-                    if long_strike:
-                        long_contract = await feed.get_option_contract_by_strike(best_contract.lastTradeDateOrContractMonth, long_strike, right='P')
-
-                    if long_contract:
-                        msg = f"Opening Entry (Spread): Sell {qty}x Bull Put Spread ({best_contract.localSymbol} / {long_contract.localSymbol})"
-                    else:
-                        msg = f"Opening Entry: Sell {qty}x {best_contract.localSymbol} (Strike {best_contract.strike})"
-                    
-                    logger.info(msg)
-                    if bot: await bot.send_message(msg, level='INFO')
                     
                     # Pre-flight re-check
                     fresh_positions = await connector.ib.reqPositionsAsync()
@@ -1133,7 +1107,6 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
                         logger.info('Entry skipped after exposure/market re-check.')
                         continue
                     if (refreshed_signal['strike'] != target_strike or
-                            refreshed_signal.get('long_strike') != long_strike or
                             refreshed_signal['dte'] != target_dte or
                             refreshed_signal['entry_mode'] != entry_signal['entry_mode']):
                         logger.info('Entry deferred: strike changed during contract selection.')
@@ -1146,12 +1119,22 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
                     logger.info('Entry pre-flight: %s; submitting %s', entry_signal['reason'], qty)
                     
                     trace_id = str(uuid.uuid4())
-                    if long_contract:
-                        trade = await executor.execute_spread(best_contract, long_contract, qty)
-                        symbol_desc = f"{best_contract.localSymbol}/{long_contract.localSymbol}"
-                    else:
-                        trade = await executor.place_order(best_contract, 'SELL', qty)
-                        symbol_desc = best_contract.localSymbol
+                    if await entry_pause.blocks_entry(market_clock.get_current_time().date(), fresh_price):
+                        await asyncio.sleep(60)
+                        continue
+                    if any(p.contract.conId == best_contract.conId and p.position > 0 for p in fresh_positions):
+                        logger.warning('Entry skipped: short sale would close an existing long put.')
+                        await asyncio.sleep(30)
+                        continue
+                    if bot:
+                        await bot.send_message(f'Entry: sell {qty}x {best_contract.localSymbol}', level='INFO')
+                    if (not context.trading_enabled or not market_clock.can_manage_positions()
+                            or (entry_signal['entry_mode'] == 'normal' and not market_clock.can_trade_entry())
+                            or entry_cooldown.remaining(entry_interval) > 0):
+                        continue
+                    trade = await executor.place_order(best_contract, 'SELL', qty,
+                                                       on_submit=entry_cooldown.record_submission)
+                    symbol_desc = best_contract.localSymbol
                     
                     if trade and executor.has_fill(trade):
                         audit_logger.log_trade(
@@ -1178,6 +1161,8 @@ async def run_strategy_session(bot=None, suppress_alert=False, close_intents=Non
             bot.get_positions_callback = None
             bot.stop_logic_callback = None
             bot.resume_logic_callback = None
+            bot.atr_status_callback = None
+            bot.atr_adopt_callback = None
             await bot.send_message("⚠️ Strategy Session Ended (Reconnecting...)", level='WARNING')
 
 

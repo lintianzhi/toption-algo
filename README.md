@@ -190,8 +190,109 @@ cannot submit that reserved quantity again. Falling targets do not
 force liquidation; rising targets can restore capacity. Fresh positions, orders,
 market data, execution mode and DTE are checked again before submission.
 Ordinary entry retains its entry window; dip entry retains the position-management
-window. Strike OTM, protection, close and roll policies are unchanged.
+window. Strike OTM, close and roll policies are unchanged.
 Missing daily-change data prevents entries when either adjustment is enabled.
+
+### New-entry drawdown pause and spacing
+
+`strategy.entry.protection` now controls a pause, not protective-put purchases:
+`enabled: true`, `lookback_trading_days: 3`, `daily_drop_pct: 2.0`. Any session
+low at least 2% below its own previous close in the last 3 trading days (including
+today) pauses both ordinary and dip NEW SP entries. Existing-position rolls,
+take profit and stop loss remain unchanged. Old VXN hedge thresholds are ignored;
+existing long puts remain manually managed.
+
+The shared startup preparation runs at startup, reconnect and scheduled restart.
+It loads the previous two trading days plus their reference closes, caches
+yesterday's close and restores today's trigger from its historical low if present.
+Before RTH, no bar for today is required. If not triggered, entry checks compare
+current price with cached yesterday's close. Once triggered, the boolean stays
+true for that exchange date. Date rollover refreshes history without cancelling
+orders. Missing/failed history blocks new entries and is retried before entry.
+No daily history requests occur on successful cached checks.
+
+`strategy.entry.min_interval_minutes: 5` spaces new entry submissions (0 disables).
+Ordinary and dip entries share the timer; a single order can still open multiple
+contracts. The interval starts when an order is submitted, including orders later
+cancelled/rejected, not when a signal appears. Attempts that never submit do not
+start the timer. Account/symbol timestamps persist across restarts in ignored
+`data/entry_cooldown.sqlite3`. Rolls/exits neither obey nor reset this interval.
+Neither filter cancels previously submitted entry orders.
+
+Both settings are editable in the Config Bot's Entry menu. Restart the trading
+process to load configuration changes and restart the Config Bot to load its menu.
+
+### Independent ATR position management
+
+Disabled by default with an empty whitelist. Enable via `atr_management` only
+after checking the intended account, whitelist and existing holdings. `QQQ`
+means long stock only, `QQQ.CALL` long calls only, `QQQ.PUT` long puts only;
+`TSM.CALL` does not include TSM shares. Each eligible USD contract is managed
+separately. Short positions are excluded. The module reuses `account.id`; when
+empty, exactly one managed account is required. There is no SP/ATR ownership lock:
+avoid overlapping stock-assignment rules through configuration yourself.
+
+Settings: `atr_period: 14`, `initial_stop_atr: 2.0`, `trailing_exit_atr: 3.0`,
+`min_dte: 30`, `regular_hours_only: true`, `max_spread_pct: 10.0`,
+`order_timeout_seconds: 60`. ATR is Wilder-smoothed, using completed underlying
+RTH daily bars (one-year warmup, cached per underlying/day), not option premiums.
+US regular sessions are checked separately for the stock and the held contract.
+ATR runs before the QQQ/VXN gates and does not depend on VXN, entry cooldown,
+drawdown entry pause or SP management windows. Global `/stop` still pauses it.
+
+Existing holdings are adopted at a **fresh current underlying price**, without
+selling/rebuying. That price and initial ATR define a fixed initial stop. Long
+stock/calls: reference minus 2 initial ATR; puts: reference plus 2 initial ATR.
+Track the post-adoption high (stock/call) or low (put); exit after a 3 latest ATR
+retracement. The trailing line can only tighten, never loosen. No fixed profit
+target is used and an ATR exit does not guarantee a profit on the option.
+Actual broker cost remains the PnL reference, not the adoption stock price.
+
+State persists by account/conId in ignored `data/atr_state.sqlite3`; don't delete
+it to restart. Intraday 1-minute history restores whole-bar extremes and proven
+crossings while disconnected or between loop iterations. Only bars entirely
+after adoption are used; the partial adoption minute cannot be exactly replayed.
+Replay never assumes whether a bar's high or low happened first. Missing history
+or gaps longer than 7 days pause evaluation with a warning rather than silently
+resetting stops. This is a polling-based software exit, not an exchange-held stop;
+disconnects, slow SP order chasing, gaps and poor liquidity can delay execution.
+
+An exit is a SELL of the actual held contract, at its own valid bid with a DAY
+limit and `outsideRth=False`. Spread limits use `(ask-bid)/mid * 100`. Timed-out
+orders are cancelled; only confirmed terminal orders with synchronized positions
+can be retried. Partial fills reduce subsequent quantities. Pending manual or
+combo orders for the same contract defer submission. Uncertain order status or
+an inactive/rejected order requires inspection, never blind resubmission. A
+persisted exit intent continues even after price rebounds. No automatic roll,
+replacement purchase or market-order fallback is added.
+
+Options at **30 DTE or less** leave ATR management: cancel only outstanding ATR
+orders, reconcile their fills, then announce manual handoff. Removing a whitelist
+entry has the same effect while the module is enabled. Disabling the entire
+module or using `/stop` prevents further actions; it does not cancel broker orders.
+Stock holdings have no DTE cutoff. Existing spread/protection legs are not inferred
+or paired: whitelist entries authorize all eligible long contracts of that type.
+
+Telegram `/atr` lists reference, ATR, stop, trailing line and state. Quantity
+increases or changed broker average cost pause a position for review; reductions
+retain its existing risk lines. After inspecting it, `/atr_adopt <conId> CONFIRM`
+explicitly starts a new reference on the next eligible RTH cycle (and may loosen
+the stop). It refuses unresolved ATR orders. Full round trips between polls cannot
+always be inferred from net holdings; explicitly re-adopt after such manual trades.
+The Config Bot has a separate ATR menu; initial-stop changes apply to new adoptions,
+not already-saved stops. Strategy/config-bot restarts load code/config changes.
+
+Before enabling on a real account, paper-test adoption, cross-restart recovery,
+both call/put directions, partial fills/cancellation, unavailable quotes, DTE
+handoff and `/stop`. Unit tests mock IBKR and cannot verify broker entitlements,
+contract-specific ticks or real execution timing.
+
+### Tests and configuration
+
+Run `./venv/bin/python -m unittest discover -s tests -q`. Entry sizing tests use
+the fixed `tests/entry_fixture.py` example, not deployment parameters. The real
+YAML is tested for structure and valid ranges separately; tuning position sizes,
+VXN tiers, dip rules or ATR settings does not require changing expected quantities.
 
 Config Bot exposes a 下跌增加额度 menu (switch and thresholds), plus the
 VXN tier's final total cap.

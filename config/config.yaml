@@ -5,6 +5,17 @@ symbol:
   volatility_index: VXN
   exchange: SMART
   currency: USD
+atr_management:
+  enabled: true
+  symbols: [QQQ, QQQ.CALL, TSM]  # e.g. [QQQ, QQQ.CALL, QQQ.PUT, TSM.CALL]; long positions only
+  min_dte: 30
+  atr_period: 14
+  initial_stop_atr: 2
+  trailing_exit_atr: 3.0
+  regular_hours_only: true
+  max_spread_pct: 10.0
+  order_timeout_seconds: 30
+
 strategy:
   timezone: America/New_York
   execution:
@@ -21,6 +32,7 @@ strategy:
       end_offset_minutes: 5
   entry:
     dte: 3
+    min_interval_minutes: 5
     frequency: daily
     rise_reduction:
       enabled: true
@@ -33,17 +45,18 @@ strategy:
     dip_increase:
       enabled: true
       rules:
-      - {drop_pct: 0.3, increase_qty: 1}
-      - {drop_pct: 0.6, increase_qty: 2}
-      - {drop_pct: 0.9, increase_qty: 3}
-      - {drop_pct: 1.2, increase_qty: 4}
-      - {drop_pct: 1.5, increase_qty: 5}
-      - {drop_pct: 1.8, increase_qty: 6}
-      - {drop_pct: 2.1, increase_qty: 7}
+      - {drop_pct: 0.3, increase_qty: 2}
+      - {drop_pct: 0.6, increase_qty: 3}
+      - {drop_pct: 0.9, increase_qty: 4}
+      - {drop_pct: 1.2, increase_qty: 5}
+      - {drop_pct: 1.5, increase_qty: 6}
+      - {drop_pct: 1.6, increase_qty: 7}
+      - {drop_pct: 1.8, increase_qty: 8}
+      - {drop_pct: 1.9, increase_qty: 9}
     protection:
       enabled: true
-      vxn_threshold: 30.0
-      otm_pct: -0.06
+      lookback_trading_days: 3
+      daily_drop_pct: 2.0
     tiers:
     - vxn_min: 0
       vxn_max: 20.37
@@ -52,32 +65,32 @@ strategy:
       otm_pct: -0.005
     - vxn_min: 20.37
       vxn_max: 22.7
-      qty: 5
-      max_sp_qty: 10
+      qty: 6
+      max_sp_qty: 11
       otm_pct: -0.01
     - vxn_min: 22.7
       vxn_max: 25.0
       qty: 7
-      max_sp_qty: 11
+      max_sp_qty: 12
       otm_pct: -0.015
     - vxn_min: 25.0
       vxn_max: 30.0
-      qty: 9
+      qty: 6
       max_sp_qty: 13
       otm_pct: -0.02
     - vxn_min: 30.0
       vxn_max: 36.0
-      qty: 10
+      qty: 4
       max_sp_qty: 15
       otm_pct: -0.02
     - vxn_min: 36.0
       vxn_max: 45.0
-      qty: 12
+      qty: 3
       max_sp_qty: 16
       otm_pct: -0.02
     - vxn_min: 45.0
       vxn_max: 999.0
-      qty: 13
+      qty: 2
       max_sp_qty: 16
       otm_pct: -0.03
   roll:

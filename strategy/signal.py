@@ -65,18 +65,10 @@ class SignalGenerator:
         target_strike_raw = current_price * (1 + otm_pct)
         target_strike = round(target_strike_raw)
         
-        # Protection Long Put (Bull Put Spread) Check
+        # Drawdown protection is a new-entry veto, handled before submission.
         long_strike = None
-        protection_cfg = self.config['strategy']['entry'].get('protection', {})
-        if protection_cfg.get('enabled', False):
-            vxn_threshold = protection_cfg.get('vxn_threshold', 30.0)
-            if vxn_value >= vxn_threshold:
-                protection_otm = protection_cfg.get('otm_pct', -0.06)
-                long_strike = round(current_price * (1 + protection_otm))
 
         signal_reason = f"VXN {vxn_value}, Dip +{capacity['dip_increase_qty']} -> Target {target_qty}x, Change {daily_change_pct}%, Reduce {reduction}x, AdjTarget {adjusted_target_qty}x (Current {current_qty}x, Stock {current_stock_lots}x, Pending {pending_qty}x)"
-        if long_strike:
-            signal_reason += f" [Spread Protection Long Put Strike {long_strike}]"
 
         return {
             'action': 'OPEN',

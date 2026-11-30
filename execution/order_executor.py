@@ -52,9 +52,10 @@ class OrderExecutor:
             return filled > 0
         return filled >= float(expected_quantity)
 
-    async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None):
+    async def place_order(self, contract, action, quantity, limit_price=None, algo_params=None, on_submit=None):
         async with self.market_data.scope() as lease:
-            return await self._place_order(lease, contract, action, quantity, limit_price, algo_params)
+            return await self._place_order(lease, contract, action, quantity, limit_price, algo_params,
+                                           on_submit=on_submit)
 
     async def retry_forced_close(self, contract, intent, allowed):
         if not allowed() or not intent.reconcile_order():
@@ -64,7 +65,7 @@ class OrderExecutor:
                                            forced_close=intent, allowed=allowed)
 
     async def _place_order(self, lease, contract, action, quantity, limit_price=None, algo_params=None,
-                           forced_close=None, allowed=None):
+                           forced_close=None, allowed=None, on_submit=None):
         """
         Places a limit order with smart chasing logic (Passive -> Aggressive).
         """
@@ -114,6 +115,8 @@ class OrderExecutor:
              order.tif = 'GTC'        # Good Till Cancelled (persist if not filled)
              
              trade = self.ib.placeOrder(contract, order)
+             if on_submit:
+                 on_submit(trade)
              return trade
 
         # --- Standard Option Logic (Smart Chasing) ---
@@ -180,6 +183,8 @@ class OrderExecutor:
             order.account = forced_close.account
             order.orderRef = 'ROLL_FAILED_CLOSE'
         trade = self.ib.placeOrder(contract, order)
+        if on_submit:
+            on_submit(trade)
         if forced_close is not None:
             forced_close.order = trade  # Retain even if chasing is interrupted.
 

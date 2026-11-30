@@ -1,4 +1,5 @@
 import asyncio
+import math
 import unittest
 from types import SimpleNamespace
 from datetime import datetime
@@ -17,7 +18,7 @@ class TestPaperQuotes(unittest.IsolatedAsyncioTestCase):
         self.connector = SimpleNamespace(ib=self.ib, market_data=MarketData(self.ib))
         self.config = {'symbol': {'underlying': 'QQQ', 'exchange': 'SMART', 'currency': 'USD',
                                   'volatility_index': 'VXN'}, 'strategy': {},
-                       'ibkr': {'paper_qqq_quote_exchange': 'SMART'}}
+                       'ibkr': {}}
 
     def tearDown(self):
         self.connector.market_data.clear()
@@ -29,25 +30,34 @@ class TestPaperQuotes(unittest.IsolatedAsyncioTestCase):
 
     async def test_paper_stock_quote_reused_by_assignment(self):
         feed = DataFeed(self.connector, self.config)
-        price, mode = await feed.get_price_and_mode(feed.underlying_contract)
-        self.assertEqual((price, mode), (101, 'UNKNOWN'))
+        price = await feed.get_underlying_price()
+        self.assertEqual(price, 101)
         self.assertEqual(feed.vol_contract.exchange, 'CBOE')
         contract = self.ib.reqMktData.call_args.args[0]
-        self.assertEqual(contract.exchange, 'SMART')
+        self.assertEqual(contract.exchange, 'ISLAND')
         executor = OrderExecutor(self.connector, self.config)
         await executor.place_order(Stock('QQQ', 'SMART', 'USD', conId=contract.conId), 'SELL', 1)
         self.ib.reqMktData.assert_called_once()
         self.assertEqual(self.ib.placeOrder.call_args.args[0].exchange, 'SMART')
 
-    async def test_do_not_treat_default_sdk_value_as_live(self):
+    async def test_delayed_ticks_are_usable_and_clear_invalidates_quotes(self):
         q = await self.connector.market_data.get(Stock('QQQ', 'SMART', 'USD', conId=123), 'core')
         await asyncio.sleep(0)
-        self.assertEqual(q.data_mode, 'UNKNOWN')
-        q.ticker.ticks = [TickData(datetime.now(), 68, 101, 1)]
+        q.received.clear()
+        # SDK values alone are not fresh data, irrespective of marketDataType.
+        self.assertTrue(math.isnan(q.last))
+        q.ticker.bid, q.ticker.ask, q.ticker.last = 103, 105, 104
+        q.ticker.ticks = [TickData(datetime.now(), code, price, 1)
+                          for code, price in [(66, 103), (67, 105), (68, 104)]]
         q.ticker.updateEvent.emit(q.ticker)
-        self.assertEqual(q.data_mode, 'DELAYED')
-        for number, mode in [(3, 'DELAYED'), (4, 'DELAYED FROZEN'), (1, 'LIVE'), (2, 'FROZEN')]:
-            q.ticker.marketDataType = number
-            self.assertEqual(q.data_mode, mode)
+        self.assertEqual((q.bid, q.ask, q.last), (103, 105, 104))
+        self.assertEqual(q.marketPrice(), 104)
         self.connector.market_data.clear()
-        self.assertEqual(q.data_mode, 'UNKNOWN')
+        for field in ('bid', 'ask', 'last'):
+            self.assertTrue(math.isnan(getattr(q, field)))
+
+    def test_quote_route_helper_paper_override_is_not_an_order_route(self):
+        # Helper-only coverage: current DataFeed/executor use ISLAND directly.
+        self.config['ibkr']['paper_qqq_quote_exchange'] = 'SMART'
+        self.assertEqual(stock_quote_exchange(self.connector, self.config, 'QQQ', 'SMART'), 'SMART')
+        self.assertEqual(stock_quote_exchange(self.connector, self.config, 'SPY', 'ARCA'), 'ARCA')
