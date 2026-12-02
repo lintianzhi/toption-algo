@@ -279,7 +279,10 @@ retain its existing risk lines. After inspecting it, `/atr_adopt <conId> CONFIRM
 explicitly starts a new reference on the next eligible RTH cycle (and may loosen
 the stop). It refuses unresolved ATR orders. Full round trips between polls cannot
 always be inferred from net holdings; explicitly re-adopt after such manual trades.
-The Config Bot has a separate ATR menu; initial-stop changes apply to new adoptions,
+The Config Bot has a separate ATR menu. Its whitelist has Add/Remove buttons:
+enter one item (e.g. `QQQ.CALL`) per action; other entries are preserved. Duplicate
+adds or missing removals do not change the file; `/cancel` aborts the input.
+Initial-stop changes apply to new adoptions,
 not already-saved stops. Strategy/config-bot restarts load code/config changes.
 
 Before enabling on a real account, paper-test adoption, cross-restart recovery,

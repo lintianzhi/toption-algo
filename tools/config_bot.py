@@ -13,6 +13,7 @@ import glob
 import fcntl
 import logging
 import shlex
+import re
 from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -365,7 +366,13 @@ def build_category_menu(cat_key):
         except (KeyError, IndexError, TypeError):
             val = '⚠️ N/A'
         display_path = path.replace('.', '/')
-        if ftype == 'bool':
+        if path == 'atr_management.symbols':
+            lines.append(f"• 白名单: `{', '.join(val) or '(empty)'}`")
+            buttons.append([
+                InlineKeyboardButton('➕ 增加白名单', callback_data='atr_symbols:add'),
+                InlineKeyboardButton('➖ 移除白名单', callback_data='atr_symbols:remove'),
+            ])
+        elif ftype == 'bool':
             icon = '✅' if val else '❌'
             lines.append(f"{icon} {name}\n  └ `{display_path}`")
             action_text = f"🔴 关闭 {name}" if val else f"🟢 开启 {name}"
@@ -501,6 +508,8 @@ def build_show_config():
 async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
+    for key in ('_atr_symbol_action', 'editing', 'editing_name', '_arr_cat', '_arr_idx'):
+        context.user_data.pop(key, None)
     text, kb = build_main_menu()
     await update.message.reply_text(text, reply_markup=kb, parse_mode='Markdown')
 
@@ -565,6 +574,7 @@ async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('_atr_symbol_action', None)
     context.user_data.pop('editing', None)
     context.user_data.pop('editing_name', None)
     await update.message.reply_text("❌ 已取消编辑。 /config 返回菜单")
@@ -580,13 +590,29 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     data = query.data
+    context.user_data.pop('_atr_symbol_action', None)
     if data.startswith(('e:', 't:')) and not _find_cat_for_path(data.split(':', 1)[1]):
         await query.edit_message_text('菜单已更新，请重新发送 /config。')
         return
 
     try:
         # ── Main Menu ──
-        if data == 'm':
+        if data in ('atr_symbols:add', 'atr_symbols:remove'):
+            for key in ('editing', 'editing_name', '_arr_cat', '_arr_idx'):
+                context.user_data.pop(key, None)
+            action = data.split(':')[1]
+            context.user_data['_atr_symbol_action'] = action
+            current = load_config()['atr_management']['symbols']
+            verb = '增加' if action == 'add' else '移除'
+            await query.edit_message_text(
+                f"当前白名单: {', '.join(current) or '(empty)'}\n\n请输入要{verb}的一个条目，例如 QQQ 或 TSM.CALL。\n/cancel 取消。",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ 返回 ATR', callback_data='c:atr')]]))
+        elif data == 'e:atr_management.symbols':
+            # Old messages must not reopen the whole-list replacement editor.
+            context.user_data.pop('editing', None)
+            text, kb = build_category_menu('atr')
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
+        elif data == 'm':
             text, kb = build_main_menu()
             await query.edit_message_text(text, reply_markup=kb, parse_mode='Markdown')
 
@@ -778,11 +804,43 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
 
+    action = context.user_data.get('_atr_symbol_action')
+    if action in ('add', 'remove'):
+        symbol = update.message.text.strip().upper()
+        if not re.fullmatch(r'[A-Z][A-Z0-9]*(?:[.-][A-Z0-9]+)*', symbol):
+            await update.message.reply_text('每次请输入一个条目，例如 QQQ、QQQ.CALL 或 TSM.PUT；不要输入列表。/cancel 取消。')
+            return
+        try:
+            # Reload on submission: retain changes made since the menu was opened.
+            cfg = load_config()
+            values = cfg['atr_management']['symbols']
+            present = any(s.upper() == symbol for s in values)
+            if action == 'add' and not present:
+                values.append(symbol)
+                save_config(cfg)
+                result = f'✅ 已增加 {symbol}。重启主程序生效。'
+            elif action == 'remove' and present:
+                cfg['atr_management']['symbols'] = [s for s in values if s.upper() != symbol]
+                save_config(cfg)
+                result = f'✅ 已移除 {symbol}。重启主程序生效。'
+            else:
+                result = f'{symbol} 已在白名单中，无需重复增加。' if action == 'add' else f'{symbol} 不在白名单中，未修改。'
+            context.user_data.pop('_atr_symbol_action', None)
+            _, kb = build_category_menu('atr')
+            current = cfg['atr_management']['symbols']
+            await update.message.reply_text(result + '\n当前白名单: ' + (', '.join(current) or '(empty)'), reply_markup=kb)
+        except Exception as e:
+            await update.message.reply_text(f'❌ 保存失败: {e}。可重试或 /cancel 取消。')
+        return
+
     if 'editing' not in context.user_data:
         # Not in editing mode, ignore stray messages
         return
 
     path = context.user_data.pop('editing')
+    if path == 'atr_management.symbols':
+        await update.message.reply_text('请通过 /config → ATR → 增加或移除白名单操作。')
+        return
     name = context.user_data.pop('editing_name', path)
     arr_cat = context.user_data.pop('_arr_cat', None)
     arr_idx = context.user_data.pop('_arr_idx', None)
