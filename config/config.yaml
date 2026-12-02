@@ -62,37 +62,37 @@ strategy:
       vxn_max: 20.37
       qty: 3
       max_sp_qty: 6
-      otm_pct: -0.005
+      otm_pct: -0.01
     - vxn_min: 20.37
       vxn_max: 22.7
       qty: 6
       max_sp_qty: 11
-      otm_pct: -0.01
+      otm_pct: -0.015
     - vxn_min: 22.7
       vxn_max: 25.0
       qty: 7
       max_sp_qty: 12
-      otm_pct: -0.015
+      otm_pct: -0.02
     - vxn_min: 25.0
       vxn_max: 30.0
       qty: 6
       max_sp_qty: 13
-      otm_pct: -0.02
+      otm_pct: -0.025
     - vxn_min: 30.0
       vxn_max: 36.0
       qty: 4
       max_sp_qty: 15
-      otm_pct: -0.02
+      otm_pct: -0.03
     - vxn_min: 36.0
       vxn_max: 45.0
       qty: 3
       max_sp_qty: 16
-      otm_pct: -0.02
+      otm_pct: -0.035
     - vxn_min: 45.0
       vxn_max: 999.0
       qty: 2
       max_sp_qty: 16
-      otm_pct: -0.03
+      otm_pct: -0.04
   roll:
     enabled: true
     stop_before_close_minutes: 15
